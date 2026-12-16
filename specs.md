@@ -56,12 +56,13 @@ curso y en su `AGENTS.md`.
 | `Aprende MinIO` | MinIO: almacenamiento de objetos S3 | `spec.md` | `minio-theme/progress` | 8 | 32 | `proyectos/document-store` |
 | `Aprende AI-DLC con Cursor y Claude` | AI-DLC: ciclo de vida auditable (Cursor + Claude) | `spec.md` | `aidlc-theme/progress` | 9 | 36 | `proyectos/aidlc-lite` |
 | `Aprende Rust` | Rust: ownership, traits, async y Axum | `spec.md` | `rust-theme/progress` | 8 | 32 | `proyectos/urlshort` |
+| `Aprende Cursor y Claude Code` | Cursor y Claude Code: agentes de código, reglas, MCP, hooks y equipo | `spec.md` | `curcc-theme/progress` | 9 | 36 | `proyectos/bitacora` |
 
 > Los conteos de módulos/lecciones son los de `web/modulos/`. Cada curso añade además `web/recursos/`
 > (cheatsheet, glosario, FAQ). Las claves se escriben completas como `<clave>-theme` y `<clave>-progress`.
 
-Cursos con proyecto ejecutable real: AI-DLC, Docker, Dotnet, MinIO, NewRelic, Python, RabbitMQ, React,
-Redis, Rust, SDD, Tailwind, TypeScript. Astro y Javascript son solo curso (web).
+Cursos con proyecto ejecutable real: AI-DLC, Cursor y Claude Code, Docker, Dotnet, MinIO, NewRelic, Python,
+RabbitMQ, React, Redis, Rust, SDD, Tailwind, TypeScript. Astro y Javascript son solo curso (web).
 
 ---
 
@@ -296,7 +297,7 @@ El **MCP de Context7** se declara una sola vez, en `Academy/opencode.json` (serv
 - Cada tarjeta muestra el **progreso** del curso: lee la clave `<clave>-progress` de `localStorage`
   (con `data-key` y `data-lessons`) y pinta una barra. Requiere navegar desde el **mismo origen**
   (servir la Academy desde una raíz común); si el origen se aísla, se muestra "sin empezar".
-- `<footer>` indica el número de cursos disponibles (hoy **19**).
+- `<footer>` indica el número de cursos disponibles (hoy **22**).
 - Al añadir un curso, añadir su tarjeta (con `data-key` y `data-lessons`) y actualizar el contador.
 
 ---

@@ -133,6 +133,7 @@ Per-course keys and specs (keep this table in sync when a course is added):
 | Aprende MinIO | `minio-*` | `spec.md` | `proyectos/document-store` |
 | Aprende AI-DLC con Cursor y Claude | `aidlc-*` | `spec.md` | `proyectos/aidlc-lite` |
 | Aprende Rust | `rust-*` | `spec.md` | `proyectos/urlshort` |
+| Aprende Cursor y Claude Code | `curcc-*` | `spec.md` | `proyectos/bitacora` |
 
 ## 5. Cover (web/index.html)
 

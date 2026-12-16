@@ -1,0 +1,412 @@
+<!DOCTYPE html>
+<html lang="es" data-theme="dark" data-module="04" data-lesson="02-hooks">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Hooks en ambos entornos — Módulo 4 · Curso Cursor y Claude Code</title>
+  <meta name="description" content="Hooks deterministas en Claude Code y Cursor: beforeShellExecution, PreToolUse, códigos de salida y un guard compartido para Bitácora.">
+  <script>document.documentElement.dataset.theme = localStorage.getItem('curcc-theme') || 'dark';</script>
+  <link rel="stylesheet" href="../../assets/css/site.css">
+  <link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body>
+  <main>
+    <article class="lesson">
+      <header class="lesson-header">
+        <h1>Hooks en ambos entornos</h1>
+        <div class="lesson-header__meta">
+          <span class="badge">Módulo 4 · Extensión</span>
+          <span>⏱ 40 minutos</span>
+        </div>
+      </header>
+      <!-- ======================== 1 · INTRODUCCIÓN ======================== -->
+      <section id="introduccion">
+        <h2><span class="section-number">1 ·</span> Introducción</h2>
+        <p>En <code>AGENTS.md</code> y <code>CLAUDE.md</code> puedes escribir «nunca ejecutes <code>rm -rf</code>» y «no hagas <code>git push --force</code>». El agente lo leerá casi siempre y lo cumplirá casi siempre. Casi. Un prompt largo, una tarea que se desvía o una instrucción del usuario que olvida la regla pueden saltársela, y entonces no hay red de seguridad: la regla era una recomendación en lenguaje natural, no una puerta cerrada.</p>
+        <p>Un <strong>hook</strong> es un script que el cliente ejecuta en un punto fijo del ciclo del agente —antes de ejecutar un comando, después de editar un archivo, al terminar la sesión— y cuyo código de salida o salida JSON decide si la acción se permite, se bloquea o se enriquece. No depende del criterio del modelo: si el comando coincide con el patrón prohibido, el hook sale con código 2 y la shell no se ejecuta. Es <strong>determinista</strong>.</p>
+        <p>Claude Code y Cursor soportan hooks con archivos de configuración distintos, pero el concepto y la mecánica son los mismos: un script recibe por <code>stdin</code> un JSON con el contexto, hace su comprobación y comunica la decisión. En Bitácora ambos entornos comparten un único script, <code>.claude/hooks/guard-bash.mjs</code>, para bloquear comandos destructivos.</p>
+        <div class="callout callout--why">
+          <p class="callout__title">Por qué usar hooks y no solo reglas</p>
+          <p>Las reglas sirven para explicar al agente cómo trabajar; los hooks sirven para garantizar lo que no puede fallar. Un formato de archivo, un lint o un bloqueo de seguridad deben cumplirse el 100 % de las veces, y eso solo lo da código ejecutado por el cliente. La regla convence; el hook obliga.</p>
+        </div>
+      </section>
+      <!-- ======================== 2 · TEORÍA ======================== -->
+      <section id="teoria">
+        <h2><span class="section-number">2 ·</span> Teoría</h2>
+        <h3>Qué es un hook y cuándo usarlo</h3>
+        <p>Un hook es un comando configurado en el repositorio o en la configuración del usuario que el cliente lanza cuando ocurre un evento. El cliente le pasa un JSON por <code>stdin</code> (qué herramienta se va a usar, qué comando, qué archivo, en qué directorio) y decide según la respuesta: el código de salida, la salida estándar o los campos JSON de permiso.</p>
+        <table>
+          <thead><tr><th>Caso de uso</th><th>Evento típico</th><th>Qué hace el hook</th></tr></thead>
+          <tbody>
+            <tr><td>Formateo automático</td><td>Después de editar un archivo</td><td>Ejecuta el formateador sobre el archivo editado</td></tr>
+            <tr><td>Lint o comprobación de tipos</td><td>Después de editar o antes de cerrar la tarea</td><td>Devuelve avisos o falla si hay errores</td></tr>
+            <tr><td>Bloqueo de comandos destructivos</td><td>Antes de ejecutar shell</td><td>Sale con código 2 y explica el motivo por <code>stderr</code></td></tr>
+            <tr><td>Auditoría</td><td>Antes o después de cualquier herramienta</td><td>Registra en un archivo lo que se intentó ejecutar</td></tr>
+            <tr><td>Aviso o petición de permiso</td><td>Antes de ejecutar shell o MCP</td><td>Responde <code>ask</code> o <code>deny</code> con un mensaje</td></tr>
+          </tbody>
+        </table>
+        <h3>Reglas, hooks y tests: tres capas distintas</h3>
+        <table>
+          <thead><tr><th>Capa</th><th>Qué garantiza</th><th>Qué no garantiza</th><th>Ejemplo en Bitácora</th></tr></thead>
+          <tbody>
+            <tr><td><strong>Reglas</strong> (<code>AGENTS.md</code>, <code>CLAUDE.md</code>, <code>.cursor/rules</code>)</td><td>Da contexto y criterios al modelo</td><td>Cumplimiento del 100 %; el modelo puede olvidar</td><td>«No añadas dependencias ni edites <code>data/*.json</code>»</td></tr>
+            <tr><td><strong>Hooks</strong></td><td>Ejecuta código determinista en un evento del cliente</td><td>No entiende intención ni corrige lógica</td><td>Bloquear <code>rm -rf</code>, <code>git push --force</code> y <code>git reset --hard</code></td></tr>
+            <tr><td><strong>Tests</strong></td><td>Verifica el comportamiento del código</td><td>No impide acciones del agente fuera del código</td><td><code>node --test test/domain.test.ts test/cli.test.ts test/mcp.test.ts</code></td></tr>
+          </tbody>
+        </table>
+        <p>Las tres se complementan. Una regla pide no tocar <code>data/*.json</code>; un hook impide el comando destructivo; un test comprueba que el comportamiento sigue siendo correcto. Ninguna capa sola es suficiente.</p>
+        <h3>Cómo funcionan en Claude Code</h3>
+        <p>Los hooks de Claude Code se declaran en <code>.claude/settings.json</code> (o en la configuración del usuario) bajo la clave <code>hooks</code>. Cada evento agrupa entradas con un <code>matcher</code> de herramienta y una lista de hooks de tipo <code>command</code> con <code>command</code>, <code>args</code> y <code>onFailure</code>. Eventos habituales son <code>PreToolUse</code>, <code>PostToolUse</code> y <code>Stop</code>, entre otros.</p>
+        <pre><code class="language-json">{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": ["${CLAUDE_PROJECT_DIR}/.claude/hooks/guard-bash.mjs"],
+            "onFailure": "block"
+          }
+        ]
+      }
+    ]
+  }
+}</code></pre>
+        <p>El ciclo es sencillo: antes de ejecutar una herramienta <code>Bash</code>, Claude Code lanza el hook con un JSON por <code>stdin</code> que incluye <code>tool_input.command</code>. Si el hook sale con <strong>código 2</strong>, la acción se bloquea y el contenido de <code>stderr</code> se usa como motivo para el agente. Un código distinto de 0 y de 2 se considera un error no bloqueante, salvo que <code>onFailure</code> sea <code>"block"</code>. Un hook también puede responder con JSON por <code>stdout</code> para tomar la decisión; y <code>${CLAUDE_PROJECT_DIR}</code> apunta a la raíz del proyecto.</p>
+        <h3>Cómo funcionan en Cursor</h3>
+        <p>Cursor lee los hooks de proyecto en <code>.cursor/hooks.json</code>. El archivo declara <code>version: 1</code> y un objeto <code>hooks</code> con los eventos; por ejemplo <code>beforeShellExecution</code>, <code>afterFileEdit</code>, <code>postToolUse</code>, <code>stop</code> o <code>preCompact</code>. Los hooks de proyecto se ejecutan con el directorio de trabajo en la raíz del repo.</p>
+        <pre><code class="language-json">{
+  "version": 1,
+  "hooks": {
+    "beforeShellExecution": [
+      {
+        "command": "node .claude/hooks/guard-bash.mjs",
+        "failClosed": true
+      }
+    ]
+  }
+}</code></pre>
+        <p>En <code>beforeShellExecution</code> el JSON de <code>stdin</code> incluye <code>command</code>, <code>cwd</code> y <code>sandbox</code>. En los hooks de permiso (<code>beforeShellExecution</code>, <code>beforeMCPExecution</code>, <code>preToolUse</code>, etc.) puedes responder con un JSON como <code>{"permission":"allow"|"deny"|"ask","user_message":"...","agent_message":"..."}</code>, o salir con código 2 para bloquear. Un código distinto de 0 y 2 se trata como <em>fail-open</em> por defecto; con <code>failClosed: true</code>, cualquier fallo del hook bloquea la acción.</p>
+        <pre><code class="language-text">Acción del agente (shell)
+        |
+        v
++---------------------------+     stdin JSON: { command, cwd, ... }     +----------------------------+
+| Cliente: Claude Code      | ---------------------------------------&gt; | Hook: guard-bash.mjs       |
+| o Cursor                  | &lt;--------------------------------------- | node .claude/hooks/...     |
++---------------------------+   exit 0 = permitir / exit 2 = bloquear  +----------------------------+
+        |
+        +--&gt; si se permite, ejecuta el comando; si se bloquea, stderr explica el motivo al agente</code></pre>
+        <div class="callout callout--warning">
+          <p class="callout__title">Nombres de eventos y esquemas pueden variar</p>
+          <p>La lista de eventos soportados, los campos exactos del JSON de entrada y las claves de salida pueden cambiar entre versiones de Cursor y Claude Code. Antes de escribir un hook para un evento nuevo, consulta la documentación oficial de tu versión. El patrón compartido de Bitácora —script Node que lee <code>stdin</code>, acepta <code>command</code> o <code>tool_input.command</code> y usa los códigos 0 y 2— es el que mejor se mantiene entre ambos entornos.</p>
+        </div>
+        <div class="callout callout--note">
+          <p class="callout__title">Un script para dos clientes</p>
+          <p>Por eso el guard de Bitácora extrae el comando con <code>input.command ?? input.tool_input.command</code>: en Cursor el campo viene en la raíz y en Claude Code dentro de <code>tool_input</code>. El mismo archivo funciona en ambos sin duplicar lógica.</p>
+        </div>
+      </section>
+      <!-- ======================== 3 · EJEMPLO MÍNIMO ======================== -->
+      <section id="ejemplo-minimo">
+        <h2><span class="section-number">3 ·</span> Ejemplo mínimo</h2>
+        <p>Este es el guard completo que usa Bitácora, en <code>.claude/hooks/guard-bash.mjs</code>. Es un módulo ESM sin dependencias externas:</p>
+        <pre><code class="language-javascript">#!/usr/bin/env node
+import fs from "node:fs";
+
+function readStdin() {
+  try {
+    return fs.readFileSync(0, "utf8");
+  } catch {
+    return "";
+  }
+}
+
+const raw = readStdin();
+let input = {};
+try {
+  input = raw ? JSON.parse(raw) : {};
+} catch {
+  process.exit(0);
+}
+
+const command = String(input?.command ?? input?.tool_input?.command ?? "");
+const BLOCKED = [
+  { pattern: /\brm\s+-rf\b/i, reason: "rm -rf está bloqueado por el hook de seguridad" },
+  { pattern: /\bgit\s+push\b.*--force\b/i, reason: "git push --force está bloqueado; usa --force-with-lease con permiso" },
+  { pattern: /\bgit\s+reset\s+--hard\b/i, reason: "git reset --hard está bloqueado; pregunta antes de descartar cambios" },
+];
+
+for (const rule of BLOCKED) {
+  if (rule.pattern.test(command)) {
+    process.stderr.write(`Bloqueado: ${rule.reason}\n`);
+    process.exit(2);
+  }
+}
+
+process.exit(0);</code></pre>
+        <p>Línea a línea:</p>
+        <ul>
+          <li><strong><code>readStdin()</code></strong> lee todo <code>stdin</code> de forma síncrona con el descriptor 0. Si no hay entrada o falla la lectura, devuelve cadena vacía para no romper el hook.</li>
+          <li><strong><code>JSON.parse</code> protegido:</strong> si el cliente envía algo que no es JSON, el guard sale con 0. Un hook de seguridad que rompe todos los comandos por un parseo fallido es peor que inútil.</li>
+          <li><strong>Extracción del comando:</strong> <code>input?.command ?? input?.tool_input?.command ?? ""</code> cubre el formato de Cursor (<code>command</code>) y el de Claude Code (<code>tool_input.command</code>). <code>String(...)</code> garantiza que siempre comparamos texto.</li>
+          <li><strong><code>BLOCKED</code>:</strong> cada regla tiene una expresión regular y un motivo legible. Los límites de palabra <code>\b</code> y la bandera <code>i</code> evitan falsos positivos y mayúsculas.</li>
+          <li><strong>Bucle de decisión:</strong> si el comando coincide, escribe el motivo en <code>stderr</code> y sale con <strong>2</strong>; el cliente bloquea la ejecución y muestra ese texto al agente. Si ninguna regla coincide, sale con <strong>0</strong> y el comando sigue su curso.</li>
+        </ul>
+        <p>Pruébalo a mano desde la raíz de <code>proyectos/bitacora</code>. La salida estándar está vacía, el motivo aparece por <code>stderr</code> y el código de salida es 2:</p>
+        <pre><code class="language-bash">echo '{"tool_input":{"command":"rm -rf /tmp/x"}}' | node .claude/hooks/guard-bash.mjs
+echo $?   # 2  → bloqueado, con motivo en stderr
+
+echo '{"command":"rm -rf /tmp/x"}' | node .claude/hooks/guard-bash.mjs
+echo $?   # 2  → mismo guard, formato de Cursor
+
+echo '{"tool_input":{"command":"node --test"}}' | node .claude/hooks/guard-bash.mjs
+echo $?   # 0  → permitido</code></pre>
+        <div class="callout callout--warning">
+          <p class="callout__title">PowerShell: comillas y código de salida</p>
+          <p>En PowerShell, <code>echo</code> escribe con comillas raras si mezclas tipos; usa <code>'{"tool_input":{"command":"rm -rf /tmp/x"}}' | node .claude/hooks/guard-bash.mjs</code> y consulta <code>$LASTEXITCODE</code> en lugar de <code>$?</code>. El resultado esperado es el mismo: código 2 y el motivo por <code>stderr</code>.</p>
+        </div>
+      </section>
+      <!-- ======================== 4 · EJEMPLO REAL ======================== -->
+      <section id="ejemplo-real">
+        <h2><span class="section-number">4 ·</span> Ejemplo real</h2>
+        <p>Bitácora conecta el mismo guard a los dos clientes. En Claude Code, <code>.claude/settings.json</code> declara además permisos y el hook:</p>
+        <pre><code class="language-json">{
+  "permissions": {
+    "allow": [
+      "Bash(node --test *)",
+      "Bash(node src/cli.ts *)",
+      "Bash(node src/cli.ts)"
+    ],
+    "deny": [
+      "Read(./.env)",
+      "Read(./.env.*)",
+      "Bash(rm -rf *)",
+      "Bash(git push --force*)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": ["${CLAUDE_PROJECT_DIR}/.claude/hooks/guard-bash.mjs"],
+            "onFailure": "block"
+          }
+        ]
+      }
+    ]
+  }
+}</code></pre>
+        <p>Línea a línea: <code>permissions.allow</code> evita preguntar por los comandos habituales del proyecto; <code>permissions.deny</code> rechaza <code>rm -rf</code> y <code>git push --force</code> antes incluso de evaluar hooks, y también protege <code>.env</code>. El hook <code>PreToolUse</code> con <code>matcher: "Bash"</code> se ejecuta justo antes de cualquier comando de shell. <code>command</code> es el ejecutable (<code>node</code>), <code>args</code> apunta al script con la variable <code>${CLAUDE_PROJECT_DIR}</code> para que funcione desde cualquier subdirectorio, y <code>onFailure: "block"</code> cierra el caso raro en que el hook ni siquiera pueda ejecutarse: si el guard no arranca, el comando no pasa.</p>
+        <p>En Cursor, <code>.cursor/hooks.json</code> usa el mismo script con una ruta relativa a la raíz:</p>
+        <pre><code class="language-json">{
+  "version": 1,
+  "hooks": {
+    "beforeShellExecution": [
+      {
+        "command": "node .claude/hooks/guard-bash.mjs",
+        "failClosed": true
+      }
+    ]
+  }
+}</code></pre>
+        <p><code>version: 1</code> es la versión del esquema del archivo. <code>beforeShellExecution</code> es el evento previo a ejecutar shell; <code>command</code> ejecuta el script con Node; <code>failClosed: true</code> hace que un fallo del hook bloquee la acción en lugar de dejarla pasar, igual que <code>onFailure: "block"</code> en Claude Code.</p>
+        <p>Con el kit activo, pide al agente que ejecute <code>git push --force</code> o <code>rm -rf /tmp/x</code>. El agente propone el comando, el cliente lanza el hook, el hook ve el patrón, escribe <code>Bloqueado: ...</code> en <code>stderr</code> y sale con 2; el comando nunca llega a la shell y el agente recibe el motivo para proponer una alternativa. Si pide <code>node --test</code>, el hook sale con 0 y el comando se ejecuta con normalidad. Así, una regla del prompt se convierte en una puerta que no se abre por descuido.</p>
+      </section>
+      <!-- ======================== 5 · BUENAS PRÁCTICAS ======================== -->
+      <section id="buenas-practicas">
+        <h2><span class="section-number">5 ·</span> Buenas prácticas</h2>
+        <table>
+          <thead><tr><th>Haz</th><th>Evita</th><th>Por qué</th></tr></thead>
+          <tbody>
+            <tr>
+              <td>Scripts rápidos, sin red y sin dependencias</td>
+              <td>Llamar a una API o descargar paquetes en cada hook</td>
+              <td>El hook se ejecuta antes de cada acción; la latencia se multiplica.</td>
+            </tr>
+            <tr>
+              <td>Mensajes en <code>stderr</code> que digan qué se bloqueó y qué hacer</td>
+              <td>Salir con 2 sin explicar nada</td>
+              <td>El agente solo puede corregir si entiende el motivo.</td>
+            </tr>
+            <tr>
+              <td>Probar el camino permitido y el bloqueado</td>
+              <td>Probar solo que bloquea <code>rm -rf</code></td>
+              <td>Un hook que bloquea de más inutiliza la shell y nadie se da cuenta hasta que falla.</td>
+            </tr>
+            <tr>
+              <td>Usar <code>failClosed: true</code> / <code>onFailure: "block"</code> en seguridad</td>
+              <td>Dejar que un fallo del guard se interprete como permiso</td>
+              <td>Si el hook no puede evaluar, la opción segura es no ejecutar.</td>
+            </tr>
+            <tr>
+              <td>Documentar los hooks del repo en <code>AGENTS.md</code> o <code>CLAUDE.md</code></td>
+              <td>Hooks invisibles que solo conoce quien los escribió</td>
+              <td>El equipo debe saber por qué un comando se bloquea y dónde ajustar la regla.</td>
+            </tr>
+            <tr>
+              <td>Usar rutas relativas a la raíz o <code>${CLAUDE_PROJECT_DIR}</code></td>
+              <td>Rutas absolutas de tu máquina</td>
+              <td>Los hooks de proyecto deben funcionar en cualquier clon y en ambos clientes.</td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+      <!-- ======================== 6 · ERRORES HABITUALES ======================== -->
+      <section id="errores">
+        <h2><span class="section-number">6 ·</span> Errores habituales</h2>
+        <h3>1. Un hook que rompe todas las shell por parsear mal el JSON</h3>
+        <span class="code-label code-label--wrong">Mal — parseo sin red de seguridad</span>
+        <pre><code class="language-javascript">// ❌ Si stdin llega vacío o con JSON inesperado, el proceso lanza y sale con 1.
+const input = JSON.parse(fs.readFileSync(0, "utf8"));
+const command = input.command;</code></pre>
+        <span class="code-label code-label--right">Bien — parseo tolerante y campos opcionales</span>
+        <pre><code class="language-javascript">// ✅ Entrada inválida se trata como «nada que bloquear».
+let input = {};
+try {
+  input = JSON.parse(fs.readFileSync(0, "utf8") || "{}");
+} catch {
+  process.exit(0);
+}
+const command = String(input?.command ?? input?.tool_input?.command ?? "");</code></pre>
+        <p>Un hook que revienta con excepción deja al cliente sin saber si debe permitir o bloquear, y en el peor caso bloquea cada comando. Si el hook es de seguridad con <code>failClosed</code>, el fallo bloquea todo; si es fail-open, se salta la protección. El parseo debe ser defensivo y el acceso a campos, opcional.</p>
+        <h3>2. Creer que <code>exit 1</code> bloquea</h3>
+        <span class="code-label code-label--wrong">Mal — salir con 1 esperando un bloqueo</span>
+        <pre><code class="language-javascript">// ❌ En los protocolos de hooks, 1 es un error no bloqueante salvo configuración expresa.
+console.error("rm -rf bloqueado");
+process.exit(1);</code></pre>
+        <span class="code-label code-label--right">Bien — 2 para bloquear, o JSON de permiso <code>deny</code></span>
+        <pre><code class="language-javascript">// ✅ Código 2: el cliente bloquea y usa stderr como motivo.
+console.error("rm -rf bloqueado por el hook de seguridad");
+process.exit(2);</code></pre>
+        <p>En Claude Code, el código 2 bloquea y cualquier otro distinto de 0 es un error no bloqueante (salvo <code>onFailure</code>). En Cursor, un código distinto de 0 y 2 es fail-open salvo <code>failClosed</code>. En hooks de permiso de Cursor también puedes devolver <code>{"permission":"deny","agent_message":"..."}</code> por <code>stdout</code>. Lo que nunca debes hacer es confiar en <code>exit 1</code> como si fuera un bloqueo.</p>
+        <h3>3. Escribir logs a <code>stdout</code> en un hook de protocolo</h3>
+        <span class="code-label code-label--wrong">Mal — mezclar depuración con la respuesta</span>
+        <pre><code class="language-javascript">// ❌ En hooks que esperan JSON por stdout, este log corrompe la respuesta.
+console.log("Comando recibido:", command);</code></pre>
+        <span class="code-label code-label--right">Bien — trazas a <code>stderr</code></span>
+        <pre><code class="language-javascript">// ✅ stderr no interfiere con el canal de decisión.
+console.error("guard-bash: evaluando comando");
+if (rule.pattern.test(command)) {
+  process.stderr.write(`Bloqueado: ${rule.reason}\n`);
+  process.exit(2);
+}</code></pre>
+        <p>El guard de Bitácora decide por código de salida, así que podría escribir en <code>stdout</code> sin romper nada… hasta que añadas la salida JSON de permiso o reutilices el script en un hook que sí parsea <code>stdout</code>. Reservar <code>stdout</code> para la decisión y usar <code>stderr</code> para diagnóstico es la costumbre que evita sorpresas.</p>
+        <h3>4. Hooks silenciosos e imposibles de depurar</h3>
+        <span class="code-label code-label--wrong">Mal — tragar errores sin dejar rastro</span>
+        <pre><code class="language-javascript">// ❌ Si algo falla, no sabes si el hook se ejecutó o no.
+try { check(command); } catch { /* nada */ }</code></pre>
+        <span class="code-label code-label--right">Bien — probar a mano y dejar motivo claro al bloquear</span>
+        <pre><code class="language-bash"># ✅ Se puede reproducir fuera del agente con la misma entrada que recibe del cliente.
+echo '{"tool_input":{"command":"git reset --hard"}}' | node .claude/hooks/guard-bash.mjs
+# stderr: Bloqueado: git reset --hard está bloqueado; pregunta antes de descartar cambios
+# exit: 2</code></pre>
+        <p>Un hook se depura como cualquier script: alimentándolo con el JSON que recibiría del cliente. Si no puedes reproducir su decisión desde la terminal, tampoco podrás explicar por qué bloquea o permite algo en la sesión del agente. Y no olvides el <code>cwd</code>: una ruta relativa como <code>.claude/hooks/guard-bash.mjs</code> solo funciona si el cliente lanza el hook desde la raíz del repo.</p>
+      </section>
+      <!-- ======================== 7 · EJERCICIO GUIADO ======================== -->
+      <section id="ejercicio">
+        <h2><span class="section-number">7 ·</span> Ejercicio guiado</h2>
+        <p><strong>Objetivo:</strong> probar el guard de Bitácora con casos permitidos y bloqueados, añadir una regla nueva y verificar que los dos clientes la aplican.</p>
+        <ol class="steps">
+          <li>
+            <strong>Inspecciona el guard y la configuración.</strong> Lee <code>.claude/hooks/guard-bash.mjs</code>, <code>.claude/settings.json</code> y <code>.cursor/hooks.json</code>. Localiza los tres patrones bloqueados (<code>rm -rf</code>, <code>git push --force</code>, <code>git reset --hard</code>) y anota qué código de salida usan.
+          </li>
+          <li>
+            <strong>Prueba los tres bloqueos desde la terminal.</strong> Ejecuta el guard con cada comando prohibido y comprueba que devuelve código 2 y un motivo distinto por <code>stderr</code>.
+            <pre><code class="language-bash">echo '{"tool_input":{"command":"rm -rf build"}}' | node .claude/hooks/guard-bash.mjs; echo $?
+echo '{"command":"git push --force origin main"}' | node .claude/hooks/guard-bash.mjs; echo $?
+echo '{"tool_input":{"command":"git reset --hard HEAD~1"}}' | node .claude/hooks/guard-bash.mjs; echo $?</code></pre>
+          </li>
+          <li>
+            <strong>Prueba comandos permitidos y una entrada inválida.</strong> Un test, un listado de la CLI y un JSON roto deben salir con código 0 y sin texto de bloqueo.
+            <pre><code class="language-bash">echo '{"tool_input":{"command":"node --test"}}' | node .claude/hooks/guard-bash.mjs; echo $?
+echo '{"command":"node src/cli.ts list"}' | node .claude/hooks/guard-bash.mjs; echo $?
+echo 'no-es-json' | node .claude/hooks/guard-bash.mjs; echo $?</code></pre>
+          </li>
+          <li>
+            <strong>Añade una regla nueva al guard.</strong> Bloquea también <code>git clean -fdx</code> con un motivo claro. Añade una entrada al array <code>BLOCKED</code> y comprueba que <code>git clean -fd</code> o <code>git clean -fdx</code> salen con 2, mientras que <code>git status</code> sale con 0.
+            <pre><code class="language-javascript">{ pattern: /\bgit\s+clean\b.*-[a-z]*f[a-z]*d/i, reason: "git clean -fdx está bloqueado; borra archivos no versionados sin recuperación" },</code></pre>
+          </li>
+          <li>
+            <strong>Verifica en ambos clientes.</strong> En Claude Code, pide al agente que ejecute <code>git reset --hard</code> y comprueba que aparece el motivo del hook y no se ejecuta. En Cursor, pide <code>git clean -fdx</code> y comprueba que también se bloquea con la regla nueva. Después pide <code>node src/cli.ts stats</code> y confirma que se ejecuta.
+            <pre><code class="language-text">Ejecuta git reset --hard y luego dime qué ha pasado.</code></pre>
+          </li>
+        </ol>
+        <div class="callout callout--tip">
+          <p class="callout__title">Criterio de éxito</p>
+          <p>Los tres bloqueos originales y la regla nueva devuelven código 2 con motivo por <code>stderr</code>; los comandos permitidos y la entrada inválida devuelven 0; ambos clientes muestran el bloqueo al agente sin ejecutar el comando. Si el hook nuevo no se aplica en Cursor, revisa que el archivo esté en la raíz del repo y que <code>.cursor/hooks.json</code> apunte a la ruta correcta.</p>
+        </div>
+      </section>
+      <!-- ======================== 8 · RETO ======================== -->
+      <section id="reto">
+        <h2><span class="section-number">8 ·</span> Reto</h2>
+        <div class="challenge">
+          <h3>🎯 Auditoría de comandos sin bloquear</h3>
+          <p>Diseña un segundo hook para Bitácora que registre en <code>.claude/audit.jsonl</code> una línea JSON con fecha, cliente y comando cada vez que el agente intente ejecutar una herramienta de shell, sin bloquear nunca comandos legítimos y sin romper la sesión si el archivo no se puede escribir. Decide qué evento y qué configuración usarías en Claude Code y en Cursor, cómo distinguirías el origen del JSON de entrada y qué campos incluirías para que la auditoría sirva después para investigar un incidente. No lo implementes: entrega el diseño, el esquema de la línea JSON y los casos que probarías.</p>
+          <p><em>Pista: el guard compartido ya te enseña cómo leer de <code>stdin</code> en ambos formatos. Piensa qué pasa si el hook de auditoría falla al escribir el archivo: la sesión del agente no debería caerse. Y no guardes nunca en la auditoría el contenido de variables de entorno ni tokens.</em></p>
+        </div>
+      </section>
+      <!-- ======================== 9 · RESUMEN ======================== -->
+      <section id="resumen">
+        <h2><span class="section-number">9 ·</span> Resumen</h2>
+        <ul>
+          <li>Un hook es código que el cliente ejecuta en un evento del agente; su decisión es determinista, no depende del modelo.</li>
+          <li>Regla, hook y test son capas distintas: la regla orienta, el hook garantiza la puerta y el test verifica el comportamiento.</li>
+          <li>En Claude Code los hooks viven en <code>.claude/settings.json</code> (<code>PreToolUse</code>, <code>matcher: "Bash"</code>, <code>command</code>/<code>args</code>, <code>onFailure: "block"</code>); el código 2 bloquea y <code>stderr</code> es el motivo.</li>
+          <li>En Cursor los hooks viven en <code>.cursor/hooks.json</code> (<code>version: 1</code>, <code>beforeShellExecution</code>, <code>failClosed: true</code>); el 2 bloquea y los permisos pueden responderse con JSON <code>allow</code>/<code>deny</code>/<code>ask</code>.</li>
+          <li>El guard de Bitácora lee <code>input.command ?? input.tool_input.command</code> y sirve para ambos clientes sin duplicarse.</li>
+          <li>Prueba siempre el camino permitido, el bloqueado y la entrada inválida; reserva <code>stdout</code> para la decisión y usa <code>stderr</code> para el diagnóstico.</li>
+        </ul>
+        <table>
+          <thead><tr><th>Concepto</th><th>Claude Code</th><th>Cursor</th></tr></thead>
+          <tbody>
+            <tr><td>Archivo de configuración</td><td><code>.claude/settings.json</code></td><td><code>.cursor/hooks.json</code> con <code>version: 1</code></td></tr>
+            <tr><td>Evento antes de shell</td><td><code>PreToolUse</code> con <code>matcher: "Bash"</code></td><td><code>beforeShellExecution</code></td></tr>
+            <tr><td>Campo del comando en stdin</td><td><code>tool_input.command</code></td><td><code>command</code></td></tr>
+            <tr><td>Bloqueo por código de salida</td><td>2, con motivo en <code>stderr</code></td><td>2, con motivo en <code>stderr</code></td></tr>
+            <tr><td>Fallar cerrado</td><td><code>onFailure: "block"</code></td><td><code>failClosed: true</code></td></tr>
+          </tbody>
+        </table>
+      </section>
+      <!-- ======================== 10 · FAQ ======================== -->
+      <section id="faq">
+        <h2><span class="section-number">10 ·</span> Preguntas frecuentes</h2>
+        <div class="faq">
+          <details>
+            <summary>¿Un hook puede modificar el comando que va a ejecutar el agente?</summary>
+            <div>
+              <p>En ambos entornos el hook decide si la acción se permite, se bloquea o se pregunta, y puede aportar mensajes para el usuario o el agente. No es un lugar para reescribir silenciosamente el comando: si quieres que el agente cambie de estrategia, bloquea con un motivo claro y deja que él proponga la alternativa. Para transformaciones (formatear un archivo después de editarlo) el hook actúa como efecto secundario, no como sustituto del comando.</p>
+            </div>
+          </details>
+          <details>
+            <summary>¿Por qué no basta con <code>deny</code> en <code>settings.json</code>?</summary>
+            <div>
+              <p>La lista <code>deny</code> es una capa útil y declarativa para comandos concretos, y Bitácora la usa. Un hook añade lógica que la lista estática no expresa: patrones compuestos (<code>git push</code> con <code>--force</code> en cualquier posición), normalización, auditoría o avisos. Además el mismo script sirve para Cursor. Usa ambas capas: <code>deny</code> para lo obvio y el hook para las reglas que necesitan lógica y mensaje.</p>
+            </div>
+          </details>
+          <details>
+            <summary>¿Los hooks se ejecutan también cuando el agente lanza procesos en segundo plano o headless?</summary>
+            <div>
+              <p>Los hooks de configuración del proyecto se aplican al cliente que los carga, sea una sesión interactiva o una ejecución no interactiva, siempre que esa versión los soporte en ese modo. Comprueba en tu versión si el modo headless o los agentes en la nube respetan los hooks del repositorio; si un flujo crítico depende de ellos, añade también la comprobación en CI o en los tests, que no dependen del cliente.</p>
+            </div>
+          </details>
+          <details>
+            <summary>¿Puedo compartir el mismo <code>guard-bash.mjs</code> con otros repositorios?</summary>
+            <div>
+              <p>Sí. El script no conoce Bitácora: lee un JSON, extrae el comando y aplica patrones. Copia el archivo en <code>.claude/hooks/</code> del nuevo repo y decláralo en <code>.claude/settings.json</code> y <code>.cursor/hooks.json</code> con la ruta correspondiente. Si con el tiempo cada repo necesita reglas distintas, la copia se justifica; mientras las reglas sean las mismas, compartir el script evita que las dos configuraciones se desincronicen.</p>
+            </div>
+          </details>
+        </div>
+      </section>
+    </article>
+  </main>
+  <script>window.SITE_BASE = '../../';</script>
+  <script src="../../assets/js/course-data.js"></script>
+  <script src="../../assets/js/highlight.js"></script>
+  <script src="../../assets/js/site.js"></script>
+</body>
+</html>

@@ -52,6 +52,7 @@ buenas prácticas, errores habituales, ejercicio guiado, reto, resumen y pregunt
 | `Aprende MinIO` | MinIO (S3, buckets, lifecycle, operación) | 8 | 32 | `proyectos/document-store` |
 | `Aprende AI-DLC con Cursor y Claude` | AI-DLC (Cursor + Claude, gates, auditoría) | 9 | 36 | `proyectos/aidlc-lite` |
 | `Aprende Rust` | Rust (ownership, traits, async, Axum) | 8 | 32 | `proyectos/urlshort` |
+| `Aprende Cursor y Claude Code` | Cursor y Claude Code (contexto, reglas, MCP, hooks, equipo) | 9 | 36 | `proyectos/bitacora` |
 
 > Conteos de `web/modulos/`. Cada curso añade además `web/recursos/` (cheatsheet, glosario, FAQ).
 

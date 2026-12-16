@@ -1,0 +1,461 @@
+<!DOCTYPE html>
+<html lang="es" data-theme="dark" data-module="08" data-lesson="02-servidor-mcp-propio">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Servidor MCP propio para la bitácora — Módulo 8 · Curso Cursor y Claude Code</title>
+  <meta name="description" content="Cómo funciona por dentro el servidor MCP de Bitácora: JSON-RPC 2.0 por stdio, herramientas, errores de protocolo y configuración en Cursor y Claude Code.">
+  <script>document.documentElement.dataset.theme = localStorage.getItem('curcc-theme') || 'dark';</script>
+  <link rel="stylesheet" href="../../assets/css/site.css">
+  <link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body>
+  <main>
+    <article class="lesson">
+      <header class="lesson-header">
+        <h1>Servidor MCP propio para la bitácora</h1>
+        <div class="lesson-header__meta">
+          <span class="badge">Módulo 8 · Proyecto final</span>
+          <span>⏱ 45 minutos</span>
+        </div>
+      </header>
+      <!-- ======================== 1 · INTRODUCCIÓN ======================== -->
+      <section id="introduccion">
+        <h2><span class="section-number">1 ·</span> Introducción</h2>
+        <p>Un agente sabe leer archivos y ejecutar comandos, pero no nace sabiendo qué es una incidencia de Bitácora. Si le pides «muéstrame lo que hay abierto», tu primer impulso es ejecutar <code>node src/cli.ts list --status open</code> y pegar la salida en el chat. Funciona una vez; a la segunda, el agente trabaja con datos congelados, no puede crear nada por sí mismo y tú haces de puente.</p>
+        <p>En Bitácora la solución ya está escrita: <code>src/mcp-server.ts</code> es un <strong>servidor MCP propio</strong> que expone la CLI como tres herramientas (<code>list_issues</code>, <code>create_issue</code> e <code>issue_stats</code>) y habla con Cursor y Claude Code por <code>stdio</code>. No usa el SDK oficial ni dependencias externas: implementa el protocolo a mano para que veas exactamente qué viaja por cada línea.</p>
+        <p>En esta lección abrirás el capó: qué es JSON-RPC 2.0, cómo se enmarcan los mensajes, qué diferencia un error de protocolo de un error de herramienta, cómo se configura en cada cliente y cómo comprobarlo de punta a punta desde la terminal, sin instalar nada.</p>
+        <div class="callout callout--why">
+          <p class="callout__title">Por qué MCP y no pegar contexto</p>
+          <p>Pegar la salida de la CLI es una foto; MCP es una conexión viva. Con MCP el agente descubre qué herramientas existen, ve sus esquemas JSON, decide cuándo llamarlas y recibe datos frescos del almacén real. Además, el mismo servidor sirve para Cursor y para Claude Code: lo escribes una vez y ambos clientes lo usan igual, sin integraciones a medida.</p>
+        </div>
+      </section>
+      <!-- ======================== 2 · TEORÍA ======================== -->
+      <section id="teoria">
+        <h2><span class="section-number">2 ·</span> Teoría</h2>
+        <h3>Qué aporta frente a otras formas de conectar el agente</h3>
+        <table>
+          <thead><tr><th>Enfoque</th><th>Cómo llega el dato</th><th>Ventaja</th><th>Límite</th></tr></thead>
+          <tbody>
+            <tr><td>Pegar la salida en el chat</td><td>Copias y pegas texto</td><td>Cero configuración</td><td>Datos congelados, manual, gasta contexto y no permite crear</td></tr>
+            <tr><td>Dejar que el agente ejecute la CLI con Bash</td><td>El agente adivina flags y parsea texto</td><td>Funciona sin servidor</td><td>Depende de que conozca los flags y de permisos de shell; la salida es texto pensado para humanos</td></tr>
+            <tr><td><strong>Servidor MCP</strong></td><td>Herramientas con esquema JSON y respuesta estructurada</td><td>Descubrimiento en tiempo real, portable entre clientes, datos frescos</td><td>Hay que implementarlo, mantenerlo y acotar permisos</td></tr>
+          </tbody>
+        </table>
+        <h3>El protocolo por dentro: JSON-RPC 2.0 sobre stdio</h3>
+        <p>MCP usa JSON-RPC 2.0: cada petición es un objeto con <code>jsonrpc: "2.0"</code>, un <code>id</code>, un <code>method</code> y <code>params</code> opcionales; cada respuesta lleva el mismo <code>id</code> y o bien <code>result</code> o bien <code>error</code>. En transporte <code>stdio</code>, cliente y servidor se hablan por los flujos estándar del subproceso con una regla estricta: <strong>un mensaje JSON compacto por línea</strong>. El cliente escribe una línea en <code>stdin</code> del servidor; el servidor responde una línea en <code>stdout</code>.</p>
+        <pre><code class="language-text">+---------------------------+       stdin: initialize / tools/list / tools/call      +---------------------------+
+| Cliente MCP               | ---------------------------------------------------&gt;  | Servidor MCP              |
+| Claude Code o Cursor      | &lt;---------------------------------------------------  | node src/mcp-server.ts    |
++---------------------------+       stdout: una línea JSON-RPC por respuesta        +-------------+-------------+
+                                                                                                  |
+                                                                                                  v
+                                                                                    data/bitacora.json</code></pre>
+        <p>Dos consecuencias prácticas. Primero, <strong><code>stdout</code> es solo protocolo</strong>: cualquier <code>console.log</code> de depuración se cuela como línea basura y rompe la conversación; los diagnósticos van a <code>stderr</code>. Segundo, cada mensaje debe terminar en <code>\n</code> y no puede contener saltos de línea sin escapar; por eso el servidor usa <code>JSON.stringify(mensaje) + "\n"</code>.</p>
+        <h3>Métodos del ciclo de vida</h3>
+        <table>
+          <thead><tr><th>Método</th><th>Tipo</th><th>Qué devuelve <code>mcp-server.ts</code></th></tr></thead>
+          <tbody>
+            <tr><td><code>initialize</code></td><td>Petición</td><td><code>{ protocolVersion: "2026-07-28", capabilities: { tools: {} }, serverInfo: { name: "bitacora", version: "1.0.0" } }</code></td></tr>
+            <tr><td><code>notifications/initialized</code></td><td>Notificación (sin <code>id</code>)</td><td>Nada: el servidor ignora las notificaciones y no responde</td></tr>
+            <tr><td><code>ping</code></td><td>Petición</td><td><code>{}</code></td></tr>
+            <tr><td><code>tools/list</code></td><td>Petición</td><td><code>{ tools: [...] }</code> con nombre, descripción e <code>inputSchema</code></td></tr>
+            <tr><td><code>tools/call</code></td><td>Petición</td><td><code>{ content: [{ type: "text", text: ... }] }</code>; si la herramienta falla añade <code>isError: true</code></td></tr>
+          </tbody>
+        </table>
+        <p>La revisión de protocolo de referencia del curso es <code>2026-07-28</code>. El cliente envía su <code>protocolVersion</code> en <code>initialize</code>; este servidor didáctico responde siempre con la constante <code>PROTOCOL_VERSION</code> y declara la capacidad <code>tools</code>. Si un cliente pide un método desconocido, recibe un error JSON-RPC; si envía una notificación (sin <code>id</code>), no recibe respuesta.</p>
+        <h3>Las tres herramientas y su <code>inputSchema</code></h3>
+        <table>
+          <thead><tr><th>Herramienta</th><th>Argumentos</th><th>Respuesta dentro de <code>content[0].text</code></th></tr></thead>
+          <tbody>
+            <tr><td><code>list_issues</code></td><td><code>status</code>, <code>priority</code>, <code>tag</code>, <code>query</code> (opcionales)</td><td><code>{ "issues": [...] }</code></td></tr>
+            <tr><td><code>create_issue</code></td><td><code>title</code> (obligatorio), <code>priority</code>, <code>tags</code> (array), <code>notes</code></td><td><code>{ "issue": {...} }</code></td></tr>
+            <tr><td><code>issue_stats</code></td><td>Ninguno</td><td><code>{ "total", "byStatus", "byPriority" }</code></td></tr>
+          </tbody>
+        </table>
+        <p>El esquema es JSON Schema y se declara en la constante <code>TOOLS</code>. Este es el de <code>create_issue</code>, tal como lo devuelve <code>tools/list</code>:</p>
+        <pre><code class="language-json">{
+  "name": "create_issue",
+  "description": "Crea una incidencia nueva en Bitácora y la guarda en disco.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "title": { "type": "string", "minLength": 1 },
+      "priority": { "type": "string", "enum": ["low", "medium", "high"], "default": "medium" },
+      "tags": { "type": "array", "items": { "type": "string" } },
+      "notes": { "type": "string" }
+    },
+    "required": ["title"],
+    "additionalProperties": false
+  }
+}</code></pre>
+        <p><code>list_issues</code> usa <code>enum</code> para <code>status</code> y <code>priority</code> y declara <code>tag</code> y <code>query</code> como cadenas; <code>issue_stats</code> tiene <code>properties: {}</code> y <code>additionalProperties: false</code>. El esquema guía al modelo, pero la validación real ocurre en <code>callTool</code> y en <code>domain.ts</code>: nunca confíes solo en el JSON Schema.</p>
+        <h3>Error de protocolo frente a error de herramienta</h3>
+        <table>
+          <thead><tr><th>Situación</th><th>Respuesta</th><th>Quién la produce</th></tr></thead>
+          <tbody>
+            <tr><td>Línea que no es JSON válido</td><td><code>error.code = -32700</code> (parse error, <code>id: null</code>)</td><td>El bucle de lectura</td></tr>
+            <tr><td>Objeto sin <code>jsonrpc: "2.0"</code> o sin <code>method</code></td><td><code>error.code = -32600</code> (solicitud inválida)</td><td><code>handleMessage</code></td></tr>
+            <tr><td>Método desconocido</td><td><code>error.code = -32601</code> (método no encontrado)</td><td><code>handleMessage</code></td></tr>
+            <tr><td>Nombre de herramienta desconocido en <code>tools/call</code></td><td><code>error.code = -32602</code> (herramienta desconocida)</td><td><code>callTool</code> con <code>RpcError</code></td></tr>
+            <tr><td>Fallo inesperado no controlado</td><td><code>error.code = -32603</code> (error interno)</td><td><code>handleMessage</code></td></tr>
+            <tr><td>La herramienta existe pero los datos no valen (título vacío, estado inválido, etc.)</td><td><code>result</code> con <code>isError: true</code> y texto <code>Error: ...</code></td><td><code>callTool</code> con <code>toolText</code></td></tr>
+          </tbody>
+        </table>
+        <p>La diferencia importa: un error JSON-RPC rompe o invalida la petición (el cliente suele señalarlo como fallo de protocolo); un <code>isError: true</code> es una respuesta válida en la que la herramienta explica al modelo qué hizo mal, de modo que el agente puede corregir los argumentos y reintentar.</p>
+        <h3>Configuración en cada cliente</h3>
+        <p>Claude Code lee <code>.mcp.json</code> en la raíz del proyecto; Cursor lee <code>.cursor/mcp.json</code> y necesita rutas absolutas, que consigue con <code>${workspaceFolder}</code>:</p>
+        <pre><code class="language-json">// .mcp.json (Claude Code, ámbito de proyecto)
+{
+  "mcpServers": {
+    "bitacora": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["src/mcp-server.ts", "--data", "data/bitacora.json"]
+    }
+  }
+}</code></pre>
+        <pre><code class="language-json">// .cursor/mcp.json (Cursor)
+{
+  "mcpServers": {
+    "bitacora": {
+      "type": "stdio",
+      "command": "node",
+      "args": [
+        "${workspaceFolder}/src/mcp-server.ts",
+        "--data",
+        "${workspaceFolder}/data/bitacora.json"
+      ]
+    }
+  }
+}</code></pre>
+        <p>Alternativa por terminal para Claude Code, que registra el servidor en el ámbito de proyecto:</p>
+        <pre><code class="language-bash">claude mcp add --transport stdio bitacora --scope project -- node src/mcp-server.ts</code></pre>
+        <div class="callout callout--warning">
+          <p class="callout__title">Nombres y ámbitos cambian entre versiones</p>
+          <p>La ubicación exacta de la configuración MCP y los pasos de la interfaz para activar un servidor en Cursor pueden variar según la versión. En este curso usamos los archivos versionados <code>.mcp.json</code> y <code>.cursor/mcp.json</code> porque viven en el repositorio y se revisan en el PR. Si tu versión pide confirmar el servidor del proyecto o activarlo en una lista, acéptalo y comprueba que aparecen las tres herramientas de Bitácora.</p>
+        </div>
+      </section>
+      <!-- ======================== 3 · EJEMPLO MÍNIMO ======================== -->
+      <section id="ejemplo-minimo">
+        <h2><span class="section-number">3 ·</span> Ejemplo mínimo</h2>
+        <p>Vamos a hablar con el servidor a mano, línea a línea, como haría un cliente MCP. Lanzamos el proceso apuntando a un archivo temporal:</p>
+        <pre><code class="language-bash">node src/mcp-server.ts --data .tmp/mcp-demo.json</code></pre>
+        <p>Escribe estas cuatro peticiones y una notificación (cada una en una línea; las respuestas van saliendo por <code>stdout</code>):</p>
+        <pre><code class="language-text">--&gt; {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-07-28","capabilities":{},"clientInfo":{"name":"manual","version":"1.0.0"}}}
+&lt;-- {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2026-07-28","capabilities":{"tools":{}},"serverInfo":{"name":"bitacora","version":"1.0.0"}}}
+
+--&gt; {"jsonrpc":"2.0","method":"notifications/initialized"}
+&lt;-- (sin respuesta: es una notificación sin id)
+
+--&gt; {"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}
+&lt;-- {"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"list_issues","description":"…","inputSchema":{"type":"object","properties":{"status":{"type":"string","enum":["open","in_progress","closed"]},"priority":{"type":"string","enum":["low","medium","high"]},"tag":{"type":"string"},"query":{"type":"string"}},"additionalProperties":false}},{"name":"create_issue","description":"…","inputSchema":{"type":"object","properties":{"title":{"type":"string","minLength":1},"priority":{"type":"string","enum":["low","medium","high"],"default":"medium"},"tags":{"type":"array","items":{"type":"string"}},"notes":{"type":"string"}},"required":["title"],"additionalProperties":false}},{"name":"issue_stats","description":"…","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}]}}
+
+--&gt; {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"create_issue","arguments":{"title":"Preparar demo MCP","priority":"high","tags":["MCP","Demo"]}}}
+&lt;-- {"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"{\n  \"issue\": {\n    \"id\": 1,\n    \"title\": \"Preparar demo MCP\",\n    \"notes\": \"\",\n    \"priority\": \"high\",\n    \"status\": \"open\",\n    \"tags\": [\n      \"demo\",\n      \"mcp\"\n    ],\n    \"createdAt\": \"2026-01-01T10:00:00.000Z\",\n    \"updatedAt\": \"2026-01-01T10:00:00.000Z\"\n  }\n}"}]}}
+
+--&gt; {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"issue_stats","arguments":{}}}
+&lt;-- {"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"{\n  \"total\": 1,\n  \"byStatus\": {\n    \"open\": 1,\n    \"in_progress\": 0,\n    \"closed\": 0\n  },\n  \"byPriority\": {\n    \"low\": 0,\n    \"medium\": 0,\n    \"high\": 1\n  }\n}"}]}}</code></pre>
+        <p>En el ejemplo, la respuesta de <code>tools/list</code> está resumida (las descripciones largas se sustituyen por <code>…</code>) y las fechas son ilustrativas. Línea a línea:</p>
+        <ul>
+          <li><code>initialize</code> es el saludo: el cliente propone versión, capacidades y su nombre; el servidor responde con la versión que habla, que solo ofrece herramientas y quién es. El <code>id: 1</code> permite emparejar petición y respuesta.</li>
+          <li>La notificación <code>notifications/initialized</code> no lleva <code>id</code>; el servidor la descarta y no escribe nada. Por eso la siguiente línea de <code>stdout</code> corresponde al <code>id: 2</code>, no a la notificación.</li>
+          <li><code>tools/list</code> devuelve el catálogo con <code>inputSchema</code>. El agente lee estos esquemas para construir llamadas válidas.</li>
+          <li><code>tools/call</code> lleva <code>params.name</code> y <code>params.arguments</code>. El resultado de la herramienta va dentro de <code>content[0].text</code> como <strong>texto</strong>: por eso el JSON interno aparece escapado (<code>\"</code>, <code>\n</code>). Fíjate en que las etiquetas <code>MCP</code> y <code>Demo</code> se normalizaron a <code>demo</code> y <code>mcp</code> ordenadas, porque la herramienta reutiliza <code>addIssue</code>.</li>
+          <li><code>issue_stats</code> no recibe argumentos y devuelve el recuento; <code>high: 1</code> refleja la incidencia recién creada.</li>
+        </ul>
+        <p>Para probarlo sin escribir a mano, encadena las líneas con una tubería y mira solo las respuestas (dos líneas: <code>initialize</code> y <code>issue_stats</code> sobre un archivo vacío):</p>
+        <pre><code class="language-bash">printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"issue_stats","arguments":{}}}' \
+  | node src/mcp-server.ts --data .tmp/mcp-vacio.json</code></pre>
+        <div class="callout callout--note">
+          <p class="callout__title">En PowerShell</p>
+          <p>El equivalente es enviar un array de cadenas por la tubería: <code>@('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}', '{"jsonrpc":"2.0","method":"notifications/initialized"}', '{"jsonrpc":"2.0","id":2,"method":"ping"}') | node src/mcp-server.ts --data .tmp/mcp-vacio.json</code>. Cada elemento se escribe como una línea en <code>stdin</code>. <code>ping</code> devuelve <code>{"jsonrpc":"2.0","id":2,"result":{}}</code>.</p>
+        </div>
+      </section>
+      <!-- ======================== 4 · EJEMPLO REAL ======================== -->
+      <section id="ejemplo-real">
+        <h2><span class="section-number">4 ·</span> Ejemplo real</h2>
+        <p>Ahora recorramos el código de <code>src/mcp-server.ts</code> y el test que lo protege, <code>test/mcp.test.ts</code>, y después usemos el servidor desde los dos clientes.</p>
+        <h3>Dentro de <code>mcp-server.ts</code></h3>
+        <ol class="steps">
+          <li>
+            <strong>Constantes y catálogo.</strong> <code>PROTOCOL_VERSION = "2026-07-28"</code>, <code>DEFAULT_DATA = "data/bitacora.json"</code> y <code>TOOLS</code> con los tres esquemas. <code>dataPathFromArgs</code> busca <code>--data</code> en <code>process.argv</code> y, si falta, usa el valor por defecto.
+          </li>
+          <li>
+            <strong>Envío y formato de resultado.</strong> <code>send(mensaje)</code> escribe <code>JSON.stringify(mensaje) + "\n"</code> en <code>process.stdout</code>. <code>toolText(valor, isError)</code> construye <code>{ content: [{ type: "text", text }] }</code>: si es error, el texto es el mensaje plano y se añade <code>isError: true</code>; si no, serializa el valor con <code>JSON.stringify(valor, null, 2)</code>.
+          </li>
+          <li>
+            <strong><code>callTool</code>.</strong> Normaliza <code>arguments</code> a un objeto plano (si no es objeto o es array, usa <code>{}</code>). Si el nombre no es una de las tres herramientas lanza <code>RpcError(-32602, ...)</code>, que escapa como error de protocolo. Dentro de un <code>try/catch</code> valida tipos (<code>tag</code> y <code>query</code> texto; <code>title</code> texto; <code>tags</code> lista de textos; <code>notes</code> texto), carga el tablero con <code>loadBoard</code>, llama al dominio, guarda si hace falta y devuelve <code>toolText</code>. Cualquier error de dominio, de validación o de disco se convierte en <code>toolText("Error: " + message, true)</code>.
+          </li>
+          <li>
+            <strong><code>handleMessage</code>.</strong> Rechaza con <code>-32600</code> lo que no tenga <code>jsonrpc: "2.0"</code> o <code>method</code>; si <code>id === undefined</code> es notificación y devuelve <code>undefined</code> (no se envía nada). Enruta <code>initialize</code>, <code>ping</code>, <code>tools/list</code> y <code>tools/call</code>; un método distinto lanza <code>RpcError(-32601, ...)</code>; un error no esperado se devuelve como <code>-32603</code>.
+          </li>
+          <li>
+            <strong>Bucle de lectura.</strong> <code>readline.createInterface({ input: process.stdin, crlfDelay: Infinity })</code> emite una línea por mensaje. Ignora líneas vacías, intenta <code>JSON.parse</code> y, si falla, responde <code>-32700</code> con <code>id: null</code>. Si <code>handleMessage</code> devuelve algo, lo envía. La clase <code>RpcError</code> solo aporta un <code>code</code> para distinguir los errores que deben salir como error JSON-RPC.
+          </li>
+        </ol>
+        <h3>Dentro de <code>test/mcp.test.ts</code></h3>
+        <p>El test no llama a funciones internas: arranca un proceso real y actúa como cliente. <code>startServer(dataFile)</code> hace <code>spawn(process.execPath, ["src/mcp-server.ts", "--data", dataFile], { cwd: projectRoot, stdio: ["pipe", "pipe", "pipe"] })</code>, envuelve <code>child.stdout</code> con <code>readline</code> para obtener líneas asíncronas y define <code>request(mensaje)</code>: escribe el JSON con <code>\n</code> en <code>stdin</code> y espera la siguiente línea de <code>stdout</code>. <code>close()</code> cierra <code>readline</code>, termina <code>stdin</code> y mata al hijo; el <code>finally</code> lo llama y borra el directorio temporal con <code>fs.rmSync(..., { recursive: true, force: true })</code>.</p>
+        <table>
+          <thead><tr><th>Test</th><th>Qué comprueba</th></tr></thead>
+          <tbody>
+            <tr>
+              <td><code>MCP: initialize, tools/list y tools/call crean y listan incidencias</code></td>
+              <td>Comprueba <code>protocolVersion</code>, <code>serverInfo.name</code> y <code>capabilities</code>; escribe <code>notifications/initialized</code> sin esperar respuesta y verifica que el siguiente mensaje es la respuesta de <code>tools/list</code> con los nombres <code>["list_issues", "create_issue", "issue_stats"]</code>; crea una incidencia <code>high</code> con etiqueta <code>mcp</code>, comprueba que el archivo existe, la lista filtrando por <code>tag: "mcp"</code> y comprueba que <code>issue_stats</code> devuelve <code>total: 1</code> y <code>byPriority.high: 1</code>.</td>
+            </tr>
+            <tr>
+              <td><code>MCP: errores de protocolo y errores de herramienta se distinguen</code></td>
+              <td><code>no/existe</code> devuelve <code>error.code === -32601</code>; la herramienta <code>delete_everything</code> devuelve <code>-32602</code>; <code>create_issue</code> con <code>title: "   "</code> devuelve <code>result.isError: true</code> y el texto <code>Error: El título es obligatorio</code>.</td>
+            </tr>
+          </tbody>
+        </table>
+        <h3>Usarlo desde Claude Code y Cursor</h3>
+        <ol class="steps">
+          <li>
+            <strong>Comprueba que el servidor está conectado.</strong> En Claude Code, al abrir el proyecto con <code>.mcp.json</code>, acepta el servidor MCP de ámbito proyecto si te lo pide (depende de la versión). En Cursor, con <code>.cursor/mcp.json</code> presente, activa el servidor <code>bitacora</code> en su panel de MCP y confirma que lista tres herramientas. Si no aparecen, revisa que estás en la carpeta <code>proyectos/bitacora</code> y que <code>node --version</code> es 22.18+.
+          </li>
+          <li>
+            <strong>Lanza el prompt en cualquiera de los dos.</strong>
+            <pre><code class="language-text">crea una incidencia con prioridad high y muéstrame las estadísticas</code></pre>
+            El agente debería llamar a <code>create_issue</code> (por ejemplo con título «Incidencia de prueba MCP») y después a <code>issue_stats</code>. Observa en la traza de herramientas los nombres y argumentos exactos; si intenta ejecutar la CLI por Bash en vez de usar MCP, recuérdale que use las herramientas del servidor <code>bitacora</code>.
+          </li>
+          <li>
+            <strong>Verifica desde fuera del chat.</strong> El servidor MCP escribe en <code>data/bitacora.json</code>, el mismo archivo por defecto de la CLI:
+            <pre><code class="language-bash">node src/cli.ts stats
+node src/cli.ts list --priority high</code></pre>
+            Debes ver una incidencia <code>high</code> y el total incrementado. Si el servidor se lanzó con otro <code>--data</code>, la CLI no la verá: ambos deben apuntar al mismo archivo.
+          </li>
+        </ol>
+      </section>
+      <!-- ======================== 5 · BUENAS PRÁCTICAS ======================== -->
+      <section id="buenas-practicas">
+        <h2><span class="section-number">5 ·</span> Buenas prácticas</h2>
+        <table>
+          <thead><tr><th>Haz</th><th>Evita</th><th>Por qué</th></tr></thead>
+          <tbody>
+            <tr>
+              <td>Herramientas pequeñas, con nombre claro y esquema preciso</td>
+              <td>Una herramienta «haz_cualquier_cosa» con diez modos</td>
+              <td>El modelo elige mejor entre opciones acotadas y el esquema le ayuda a construir argumentos válidos.</td>
+            </tr>
+            <tr>
+              <td>Validar argumentos en <code>callTool</code> y reutilizar <code>domain.ts</code></td>
+              <td>Confiar solo en <code>inputSchema</code> o duplicar reglas</td>
+              <td>El esquema es una guía; un cliente o un test puede enviar cualquier cosa. El dominio sigue siendo la fuente de verdad.</td>
+            </tr>
+            <tr>
+              <td>Devolver JSON estable dentro de <code>content[0].text</code></td>
+              <td>Texto libre difícil de parsear o mensajes que cambian sin test</td>
+              <td>Los tests y el agente pueden interpretar la respuesta; cualquier cambio de forma se detecta en <code>mcp.test.ts</code>.</td>
+            </tr>
+            <tr>
+              <td>Escribir solo JSON-RPC en <code>stdout</code>; logs en <code>stderr</code></td>
+              <td><code>console.log("depurando", ...)</code> dentro del servidor</td>
+              <td>El cliente lee líneas de <code>stdout</code> como mensajes; una línea de log rompe el protocolo.</td>
+            </tr>
+            <tr>
+              <td>Mantener tests de protocolo con proceso real</td>
+              <td>Probar solo funciones internas de <code>callTool</code></td>
+              <td>Los tests actuales detectan fallos de framing, notificaciones, códigos de error y persistencia real.</td>
+            </tr>
+            <tr>
+              <td>Acotar permisos y no versionar secretos en la configuración MCP</td>
+              <td>Tokens en <code>.mcp.json</code> o herramientas destructivas sin control</td>
+              <td>La configuración viaja en git; las credenciales van por variables de entorno y las acciones peligrosas se piensan dos veces.</td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+      <!-- ======================== 6 · ERRORES HABITUALES ======================== -->
+      <section id="errores">
+        <h2><span class="section-number">6 ·</span> Errores habituales</h2>
+        <h3>1. Depurar con <code>console.log</code> en el servidor</h3>
+        <span class="code-label code-label--wrong">Mal — ensuciar <code>stdout</code></span>
+        <pre><code class="language-typescript">rl.on("line", (line) =&gt; {
+  console.log("línea recibida:", line); // ❌ el cliente espera JSON-RPC y recibe texto
+  // ...
+});</code></pre>
+        <span class="code-label code-label--right">Bien — <code>stderr</code> para diagnósticos o nada</span>
+        <pre><code class="language-typescript">rl.on("line", (line) =&gt; {
+  console.error("[bitacora-mcp] línea recibida"); // ✅ stderr no forma parte del protocolo
+  // ...
+});</code></pre>
+        <p><code>stdout</code> es el canal del protocolo. Cualquier texto extra se interpreta como un mensaje JSON-RPC inválido o deja al cliente desincronizado. Si necesitas trazas, escríbelas en <code>stderr</code> y quítalas o contrólalas con una variable de entorno.</p>
+        <h3>2. Olvidar el salto de línea en cada mensaje</h3>
+        <span class="code-label code-label--wrong">Mal — mensajes pegados</span>
+        <pre><code class="language-typescript">function send(message: unknown): void {
+  process.stdout.write(JSON.stringify(message)); // ❌ sin "\n"
+}</code></pre>
+        <span class="code-label code-label--right">Bien — un mensaje JSON compacto por línea</span>
+        <pre><code class="language-typescript">function send(message: unknown): void {
+  process.stdout.write(JSON.stringify(message) + "\n"); // ✅ delimitado por línea
+}</code></pre>
+        <p>El transporte <code>stdio</code> delimita mensajes por saltos de línea. Sin <code>\n</code>, el cliente no sabe que el mensaje terminó y puede quedarse esperando o concatenar dos respuestas en una línea inválida.</p>
+        <h3>3. Responder texto libre donde toca JSON-RPC</h3>
+        <span class="code-label code-label--wrong">Mal — respuesta que no es JSON-RPC</span>
+        <pre><code class="language-typescript">// ❌ El cliente espera { jsonrpc, id, result } o { jsonrpc, id, error }
+process.stdout.write("Incidencia creada\n");</code></pre>
+        <span class="code-label code-label--right">Bien — respuesta JSON-RPC con el resultado dentro de <code>content</code></span>
+        <pre><code class="language-typescript">return {
+  jsonrpc: "2.0",
+  id,
+  result: {
+    content: [{ type: "text", text: JSON.stringify({ issue }, null, 2) }],
+  },
+};</code></pre>
+        <p>El texto libre no es un mensaje JSON-RPC válido. El resultado de una herramienta va en <code>result.content</code> como bloques de contenido; para <code>create_issue</code> y compañía, un bloque <code>text</code> que contiene JSON serializado.</p>
+        <h3>4. No manejar las notificaciones</h3>
+        <span class="code-label code-label--wrong">Mal — responder a todo, incluso sin <code>id</code></span>
+        <pre><code class="language-typescript">const response = handleMessage(message, dataPath); // ❌ siempre devuelve algo
+send(response);</code></pre>
+        <span class="code-label code-label--right">Bien — si no hay <code>id</code>, no hay respuesta</span>
+        <pre><code class="language-typescript">const isNotification = id === undefined;
+if (isNotification) return undefined;
+// ...
+const response = handleMessage(message, dataPath);
+if (response !== undefined) send(response);</code></pre>
+        <p>Las notificaciones como <code>notifications/initialized</code> no esperan respuesta. Si el servidor contesta con <code>id: null</code>, el cliente recibe un mensaje que no pidió y puede desincronizar su cola de peticiones. Los errores de parseo o de solicitud inválida sí usan <code>id: null</code> porque no hay otro identificador posible.</p>
+        <h3>5. Exponer herramientas destructivas sin control</h3>
+        <span class="code-label code-label--wrong">Mal — añadir borrado masivo sin pensar permisos</span>
+        <pre><code class="language-json">{
+  "name": "delete_all_issues",
+  "description": "Borra todas las incidencias sin confirmación"
+}</code></pre>
+        <span class="code-label code-label--right">Bien — empezar por herramientas acotadas y añadir permisos y tests</span>
+        <pre><code class="language-text">list_issues  → solo lectura
+create_issue → escritura acotada a una incidencia válida
+issue_stats  → solo lectura
+# Si algún día hace falta borrar: permiso explícito, confirmación y test de error.</code></pre>
+        <p>El servidor expone acciones al modelo; una herramienta destructiva sin control es una puerta abierta a perder datos. Mantén las herramientas pequeñas y predecibles, y si añades una delicada, acompáñala de permisos del cliente, tests y una buena razón.</p>
+      </section>
+      <!-- ======================== 7 · EJERCICIO GUIADO ======================== -->
+      <section id="ejercicio">
+        <h2><span class="section-number">7 ·</span> Ejercicio guiado</h2>
+        <p><strong>Objetivo:</strong> mantener una sesión MCP a mano, provocar los tres tipos de respuesta (éxito, error de herramienta y error de protocolo) y verificar el resultado con la CLI.</p>
+        <ol class="steps">
+          <li>
+            <strong>Parte de la suite en verde.</strong>
+            <pre><code class="language-bash">cd "Aprende Cursor y Claude Code/proyectos/bitacora"
+node --test test/domain.test.ts test/cli.test.ts test/mcp.test.ts</code></pre>
+            Debes ver <code>pass 11</code>, <code>fail 0</code>.
+          </li>
+          <li>
+            <strong>Haz una sesión completa por tubería.</strong> Envía <code>initialize</code>, la notificación, <code>tools/list</code>, una creación y unas estadísticas sobre <code>.tmp/mcp-ejercicio.json</code>:
+            <pre><code class="language-bash">printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
+  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"create_issue","arguments":{"title":"Revisar filtros","priority":"high","tags":["MCP","Revision"]}}}' \
+  '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"issue_stats","arguments":{}}}' \
+  | node src/mcp-server.ts --data .tmp/mcp-ejercicio.json</code></pre>
+            Cuenta las líneas de salida: deben ser exactamente <strong>cuatro</strong> (ids 1, 2, 3 y 4). La notificación no produce respuesta. Comprueba que en la respuesta del id 3 el texto interior tiene <code>status: "open"</code>, <code>priority: "high"</code> y <code>tags: ["mcp", "revision"]</code>.
+          </li>
+          <li>
+            <strong>Verifica con la CLI.</strong>
+            <pre><code class="language-bash">node src/cli.ts --data .tmp/mcp-ejercicio.json stats
+# Total: 1
+# Por estado: open=1 in_progress=0 closed=0
+# Por prioridad: low=0 medium=0 high=1</code></pre>
+            La CLI y el servidor comparten <code>domain.ts</code> y <code>store.ts</code>: lo que crea MCP se ve desde la CLI sin conversión alguna.
+          </li>
+          <li>
+            <strong>Provoca un error de herramienta.</strong> Envía una creación con título de espacios:
+            <pre><code class="language-bash">printf '%s\n' \
+  '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"create_issue","arguments":{"title":"   "}}}' \
+  | node src/mcp-server.ts --data .tmp/mcp-ejercicio.json</code></pre>
+            La respuesta debe ser <code>{"jsonrpc":"2.0","id":5,"result":{"content":[{"type":"text","text":"Error: El título es obligatorio"}],"isError":true}}</code>. No hay campo <code>error</code>: el protocolo funcionó y la herramienta explicó el fallo.
+          </li>
+          <li>
+            <strong>Provoca errores de protocolo.</strong> Prueba un método inexistente y una herramienta desconocida:
+            <pre><code class="language-bash">printf '%s\n' \
+  '{"jsonrpc":"2.0","id":6,"method":"no/existe","params":{}}' \
+  '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"delete_everything","arguments":{}}}' \
+  | node src/mcp-server.ts --data .tmp/mcp-ejercicio.json</code></pre>
+            Espera <code>{"jsonrpc":"2.0","id":6,"error":{"code":-32601,"message":"Método no encontrado: no/existe"}}</code> y <code>{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"Herramienta desconocida: delete_everything"}}</code>. Prueba también una línea con <code>{roto</code> y verás <code>-32700</code> con <code>id: null</code>.
+          </li>
+          <li>
+            <strong>Cierra con el test de MCP.</strong> Ejecuta solo <code>node --test test/mcp.test.ts</code> y confirma <code>pass 2</code>. Compara lo que acabas de hacer a mano con lo que hace <code>startServer</code> y <code>request</code> en el test: es la misma conversación, automatizada.
+          </li>
+        </ol>
+        <div class="callout callout--tip">
+          <p class="callout__title">Cómo leer las respuestas</p>
+          <p>Guarda la salida en un archivo (<code>... | node src/mcp-server.ts --data .tmp/mcp-ejercicio.json &gt; .tmp/salida.jsonl</code>) y examina cada línea con <code>id</code>, <code>result</code> o <code>error</code>. Si usas PowerShell, redirige con <code>| Set-Content .tmp/salida.jsonl</code>. Ver una respuesta por línea es la forma más rápida de entender cualquier servidor MCP.</p>
+        </div>
+      </section>
+      <!-- ======================== 8 · RETO ======================== -->
+      <section id="reto">
+        <h2><span class="section-number">8 ·</span> Reto</h2>
+        <div class="challenge">
+          <h3>🎯 Añadir una herramienta de cierre con transiciones seguras</h3>
+          <p>Amplía el servidor con una cuarta herramienta, <code>close_issue</code>, que reciba <code>{ "id": number }</code> (entero positivo, obligatorio), cierre la incidencia usando <code>closeIssue</code> y guarde el tablero. Debe respetar las transiciones: una incidencia inexistente, un id no válido o una incidencia ya cerrada deben volver como <code>isError: true</code> con un mensaje claro en español. Actualiza <code>tools/list</code> y los tests de <code>test/mcp.test.ts</code>, sin cambiar los nombres ni los esquemas de <code>list_issues</code>, <code>create_issue</code> e <code>issue_stats</code>, y actualiza el <code>README.md</code>.</p>
+          <p><em>Pista: declara <code>inputSchema</code> con <code>type: "integer"</code>, <code>minimum: 1</code> y <code>required: ["id"]</code>; valida en <code>callTool</code> que <code>args.id</code> sea un entero positivo antes de llamar a <code>closeIssue</code>. Escribe primero un test que cree una incidencia, la cierre y compruebe que cerrarla dos veces devuelve <code>isError: true</code>.</em></p>
+        </div>
+      </section>
+      <!-- ======================== 9 · RESUMEN ======================== -->
+      <section id="resumen">
+        <h2><span class="section-number">9 ·</span> Resumen</h2>
+        <ul>
+          <li>MCP expone acciones de Bitácora como herramientas con esquema para que Cursor y Claude Code las descubran y llamen en tiempo real, sin pegar contexto.</li>
+          <li>El transporte es <code>stdio</code> con JSON-RPC 2.0: un mensaje JSON compacto por línea, <code>stdout</code> solo para protocolo y diagnósticos en <code>stderr</code>.</li>
+          <li>Ciclo de vida: <code>initialize</code>, notificación <code>notifications/initialized</code> (sin respuesta), <code>ping</code>, <code>tools/list</code> y <code>tools/call</code>. Revisión de referencia <code>2026-07-28</code>.</li>
+          <li>Tres herramientas: <code>list_issues</code>, <code>create_issue</code> e <code>issue_stats</code>. Devuelven <code>content[0].text</code> con JSON serializado.</li>
+          <li>Error de protocolo (<code>-32700</code>, <code>-32600</code>, <code>-32601</code>, <code>-32602</code>, <code>-32603</code>) frente a error de herramienta (<code>isError: true</code>): el segundo es una respuesta válida que el modelo puede corregir.</li>
+          <li>Configuración versionada: <code>.mcp.json</code> para Claude Code y <code>.cursor/mcp.json</code> con <code>${workspaceFolder}</code> para Cursor; ambos apuntan al mismo archivo de datos que la CLI.</li>
+        </ul>
+        <table>
+          <thead><tr><th>Pieza</th><th>Ubicación</th><th>Para qué sirve</th></tr></thead>
+          <tbody>
+            <tr><td>Catálogo</td><td><code>TOOLS</code> en <code>mcp-server.ts</code></td><td>Nombre, descripción e <code>inputSchema</code> de cada herramienta</td></tr>
+            <tr><td>Validación</td><td><code>callTool</code> + <code>domain.ts</code></td><td>Rechazar tipos y reglas inválidas con mensajes claros</td></tr>
+            <tr><td>Protocolo</td><td><code>handleMessage</code> + <code>RpcError</code></td><td>Enrutar métodos y separar errores JSON-RPC de errores de herramienta</td></tr>
+            <tr><td>Test de contrato</td><td><code>test/mcp.test.ts</code></td><td>Proceso real, notificaciones y errores comprobados de punta a punta</td></tr>
+          </tbody>
+        </table>
+      </section>
+      <!-- ======================== 10 · FAQ ======================== -->
+      <section id="faq">
+        <h2><span class="section-number">10 ·</span> Preguntas frecuentes</h2>
+        <div class="faq">
+          <details>
+            <summary>¿Por qué implementar el protocolo a mano en vez de usar el SDK oficial?</summary>
+            <div>
+              <p>Porque el objetivo de esta lección es ver qué viaja por el cable y mantener el proyecto sin dependencias ni red. Para un servidor de producción, el SDK oficial de MCP reduce errores de protocolo y cubre más capacidades; el README de Bitácora lo recomienda explícitamente. Lo aprendido aquí te sirve para depurar cualquier servidor MCP, uses SDK o no.</p>
+            </div>
+          </details>
+          <details>
+            <summary>¿Por qué el resultado de la herramienta es un texto con JSON dentro?</summary>
+            <div>
+              <p>Porque MCP define <code>result.content</code> como una lista de bloques de contenido, y el bloque <code>text</code> es el más sencillo y universal. El cliente muestra o pasa al modelo ese texto; como nuestro texto es un JSON serializado con <code>JSON.stringify(valor, null, 2)</code>, el agente lo interpreta sin ambigüedad y los tests pueden hacer <code>JSON.parse(result.content[0].text)</code>.</p>
+            </div>
+          </details>
+          <details>
+            <summary>¿Puedo conectar el mismo servidor a Cursor y a Claude Code a la vez?</summary>
+            <div>
+              <p>Sí. Cada cliente lanza su propio subproceso <code>node src/mcp-server.ts</code> y ambos leen y escriben el mismo <code>data/bitacora.json</code>. Para uso normal va bien, pero no hay bloqueo de archivos: dos escrituras simultáneas podrían pisarse. En producción conviene un almacén con concurrencia segura o serializar el acceso, como advierte el README.</p>
+            </div>
+          </details>
+          <details>
+            <summary>El servidor aparece conectado pero el agente no usa las herramientas, ¿qué reviso?</summary>
+            <div>
+              <p>Primero, que el cliente esté abierto en <code>proyectos/bitacora</code> y que las tres herramientas aparezcan listadas. Después, que el prompt nombre la acción con claridad («usa la herramienta <code>create_issue</code> del servidor <code>bitacora</code>»). Si el agente intenta ejecutar la CLI por Bash, puede estar usando otra vía: pídele explícitamente MCP. Y comprueba que <code>--data</code> del servidor y el de la CLI apuntan al mismo archivo antes de concluir que «no guardó nada».</p>
+            </div>
+          </details>
+          <details>
+            <summary>Si una herramienta falla por datos inválidos, ¿debería devolver <code>error</code> JSON-RPC?</summary>
+            <div>
+              <p>No en este diseño. Que el título esté vacío o la incidencia no exista es un fallo de ejecución esperable: la conversación sigue siendo válida y el agente puede corregir los argumentos. Por eso se devuelve <code>isError: true</code> dentro de <code>result</code>. Reserva <code>error</code> para problemas de protocolo: JSON que no se puede parsear, método o herramienta que no existen, solicitud mal formada o fallo interno inesperado.</p>
+            </div>
+          </details>
+        </div>
+      </section>
+    </article>
+  </main>
+  <script>window.SITE_BASE = '../../';</script>
+  <script src="../../assets/js/course-data.js"></script>
+  <script src="../../assets/js/highlight.js"></script>
+  <script src="../../assets/js/site.js"></script>
+</body>
+</html>

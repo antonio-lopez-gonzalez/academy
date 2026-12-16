@@ -1,0 +1,368 @@
+<!DOCTYPE html>
+<html lang="es" data-theme="dark" data-module="05" data-lesson="03-debugging-con-logs">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Debugging con logs y reproducción — Módulo 5 · Curso Cursor y Claude Code</title>
+  <meta name="description" content="Depura con agentes sobre Bitácora: reproduce el fallo, aísla la causa, formula una hipótesis, instrumenta, corrige y añade un test de regresión.">
+  <script>document.documentElement.dataset.theme = localStorage.getItem('curcc-theme') || 'dark';</script>
+  <link rel="stylesheet" href="../../assets/css/site.css">
+  <link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body>
+  <main>
+    <article class="lesson">
+      <header class="lesson-header">
+        <h1>Debugging con logs y reproducción</h1>
+        <div class="lesson-header__meta">
+          <span class="badge">Módulo 5 · Flujos reales</span>
+          <span>⏱ 40 minutos</span>
+        </div>
+      </header>
+      <!-- ======================== 1 · INTRODUCCIÓN ======================== -->
+      <section id="introduccion">
+        <h2><span class="section-number">1 ·</span> Introducción</h2>
+        <p>«No me funciona» es el peor punto de partida para un agente. Sin una reproducción, el modelo solo puede leer código y conjeturar: propone parches plausibles sobre archivos que quizá no tienen nada que ver, y a veces acierta por casualidad. El <strong>debugging asistido</strong> invierte esa dinámica: primero conviertes el fallo en un hecho reproducible; después aíslas la capa responsable, formulas una hipótesis, instrumentas lo justo, corriges y dejas un test que impida que el bug vuelva.</p>
+        <p>Un agente es especialmente útil en este ciclo porque puede ejecutar comandos, leer la salida real, añadir un test que reproduzca el fallo y corregir. Pero necesita <strong>evidencia</strong>: el comando exacto, la salida obtenida frente a la esperada, la versión de Node, el archivo y los pasos mínimos. Cuanto más preciso sea el informe, menos vueltas y menos cambios a ciegas.</p>
+        <p>En esta lección depuraremos tres tipos de fallo en <strong>Bitácora</strong>: un filtro de etiquetas con mayúsculas en datos importados, un servidor MCP que contamina <code>stdout</code> con una línea de depuración y una opción de CLI que se traga otra opción como valor. En los tres casos el ciclo es el mismo.</p>
+        <div class="callout callout--analogy">
+          <p class="callout__title">La analogía del taller</p>
+          <p>Un mecánico que solo escucha «hace un ruido raro» puede cambiar piezas al azar. Si le llevas el coche, lo arrancas delante de él y reproduce el ruido al girar a la izquierda, puede aislar la pieza, probar una hipótesis y comprobar si desaparece. La reproducción es el coche arrancado delante del agente; sin ella, solo hay conjeturas.</p>
+        </div>
+      </section>
+      <!-- ======================== 2 · TEORÍA ======================== -->
+      <section id="teoria">
+        <h2><span class="section-number">2 ·</span> Teoría</h2>
+        <h3>El ciclo de debugging</h3>
+        <pre><code class="language-text">reporte
+  |
+  v
+1. REPRODUCIR con el comando mínimo y datos de prueba -&gt; fallo observable
+  |
+  v
+2. AISLAR la capa: dominio, store, CLI o servidor MCP
+  |
+  v
+3. HIPÓTESIS escrita: «el fallo ocurre porque ...»
+  |
+  v
+4. INSTRUMENTAR: logs acotados o test que demuestre la hipótesis
+  |
+  v
+5. CORREGIR una sola causa
+  |
+  v
+6. TEST DE REGRESIÓN que fallaba antes y pasa ahora + suite completa</code></pre>
+        <p>El orden no es burocracia: cada etapa reduce el espacio de búsqueda. Si no puedes reproducir, no sabes si has arreglado algo; si no aíslas, cambias varias capas a la vez y no sabes cuál era la culpable; si no formulas hipótesis, el agente prueba parches; si no dejas test de regresión, el bug puede volver con el siguiente cambio.</p>
+        <h3>Información útil para el agente</h3>
+        <table>
+          <thead><tr><th>Dato</th><th>Ejemplo en Bitácora</th><th>Por qué lo necesita</th></tr></thead>
+          <tbody>
+            <tr><td>Comando exacto</td><td><code>node src/cli.ts --data /tmp/bitacora-tag.json list --tag cli</code></td><td>El agente puede repetirlo tal cual, sin adivinar rutas ni flags</td></tr>
+            <tr><td>Salida real acotada</td><td><code>Sin incidencias.</code> o una excepción de 5 líneas</td><td>Las 10-20 líneas relevantes bastan; 500 líneas de log ocultan la señal</td></tr>
+            <tr><td>Esperado frente a obtenido</td><td>Esperaba <code>#1 [open] (high) Corregir parser · #CLI</code></td><td>Define el criterio de arreglo</td></tr>
+            <tr><td>Versión y entorno</td><td><code>node --version</code> (22.18+), Windows/Linux, shell</td><td>Descarta diferencias de runtime y de sintaxis de comandos</td></tr>
+            <tr><td>Archivo o símbolo</td><td><code>listIssues</code> en <code>src/domain.ts</code></td><td>Orienta la búsqueda sin adjuntar todo el repo</td></tr>
+            <tr><td>Datos mínimos</td><td>Un JSON de dos incidencias en un archivo temporal</td><td>Reproducción determinista, sin tocar <code>data/</code> real ni exponer datos</td></tr>
+            <tr><td>Flujo de errores</td><td><code>stdout</code>, <code>stderr</code> y código de salida por separado</td><td>La CLI escribe errores en <code>stderr</code>; MCP solo habla JSON-RPC en <code>stdout</code></td></tr>
+          </tbody>
+        </table>
+        <h3>Logs: instrumentar sin contaminar</h3>
+        <p>Un log útil es temporal, acotado y va al sitio correcto. En una CLI, los errores de usuario van a <code>stderr</code> y la salida normal a <code>stdout</code>. En el servidor MCP la regla es más estricta: <strong><code>stdout</code> es solo el canal JSON-RPC</strong>, un mensaje JSON por línea; cualquier diagnóstico debe ir a <code>stderr</code> o quitarse antes de terminar. Un <code>console.log</code> olvidado en <code>mcp-server.ts</code> rompe el protocolo del cliente.</p>
+        <div class="callout callout--warning">
+          <p class="callout__title">No pegues logs con secretos ni rutas personales</p>
+          <p>Los logs y archivos de datos pueden contener rutas de tu máquina, <code>.env</code> o datos reales de <code>data/*.json</code>. Para depurar usa un archivo temporal con el mínimo de incidencias posible, recorta el log a lo relevante y no adjuntes <code>data/</code> ni variables de entorno. Las reglas de permisos de Bitácora bloquean <code>.env</code>, pero tú tampoco debes copiarlo en el prompt.</p>
+        </div>
+        <h3>Pedir hipótesis antes de tocar código</h3>
+        <p>Un buen prompt de depuración no es «arréglalo», sino: «con este comando, esta salida y este esperado, ¿cuál es tu hipótesis? No edites <code>src/</code> todavía; escribe primero un test que reproduzca el fallo y ejecútalo». Esa secuencia convierte al agente en investigador y deja una prueba visible de la causa. La misma disciplina sirve en Cursor (Agent con <code>@src/domain.ts @test/domain.test.ts</code> y permiso para ejecutar <code>node --test</code>) y en Claude Code (modo plan si el arreglo toca varios archivos, o ejecución directa si el alcance es de un archivo).</p>
+        <div class="callout callout--warning">
+          <p class="callout__title">Modo plan y permisos varían con la versión</p>
+          <p>Las formas de activar modo plan, de aprobar comandos y de invocar subagentes cambian entre versiones y planes de Claude Code y Cursor. Para reproducir no necesitas nada especial: basta con una terminal y <code>node</code>. Si tu entorno no permite ejecutar tests al agente, ejecútalos tú y pégale la salida real.</p>
+        </div>
+      </section>
+      <!-- ======================== 3 · EJEMPLO MÍNIMO ======================== -->
+      <section id="ejemplo-minimo">
+        <h2><span class="section-number">3 ·</span> Ejemplo mínimo</h2>
+        <p><strong>Reporte:</strong> «Una incidencia etiquetada <code>CLI</code> en un tablero importado no aparece al ejecutar <code>list --tag cli</code>».</p>
+        <p><strong>1. Reproducir.</strong> Crea un tablero temporal con una sola incidencia cuya etiqueta está en mayúsculas, como haría un fichero antiguo o editado a mano. En bash o WSL:</p>
+        <pre><code class="language-bash">cat &gt; /tmp/bitacora-tag.json &lt;&lt;'JSON'
+{
+  "nextId": 2,
+  "issues": [
+    {
+      "id": 1,
+      "title": "Corregir parser",
+      "notes": "",
+      "priority": "high",
+      "status": "open",
+      "tags": ["CLI"],
+      "createdAt": "2026-01-01T10:00:00.000Z",
+      "updatedAt": "2026-01-01T10:00:00.000Z"
+    }
+  ]
+}
+JSON
+node src/cli.ts --data /tmp/bitacora-tag.json list --tag cli
+node src/cli.ts --data /tmp/bitacora-tag.json list --tag CLI</code></pre>
+        <div class="callout callout--note">
+          <p class="callout__title">Equivalente en PowerShell</p>
+          <p>En Windows, crea el archivo con un here-string y ejecuta la misma CLI con <code>$env:TEMP</code>:<br>
+          <code>@'</code><br>
+          <code>{"nextId":2,"issues":[{"id":1,"title":"Corregir parser","notes":"","priority":"high","status":"open","tags":["CLI"],"createdAt":"2026-01-01T10:00:00.000Z","updatedAt":"2026-01-01T10:00:00.000Z"}]}</code><br>
+          <code>'@ | Set-Content -Encoding utf8 "$env:TEMP\bitacora-tag.json"</code></p>
+        </div>
+        <p>Salida real:</p>
+        <pre><code class="language-text">$ node src/cli.ts --data /tmp/bitacora-tag.json list --tag cli
+Sin incidencias.
+
+$ node src/cli.ts --data /tmp/bitacora-tag.json list --tag CLI
+#1 [open] (high) Corregir parser · #CLI</code></pre>
+        <p><strong>2. Aislar.</strong> La CLI parsea bien ambas órdenes y el tablero tiene una incidencia; la diferencia está en la comparación de etiquetas. En <code>src/domain.ts</code>, <code>listIssues</code> hace <code>const tag = filter.tag?.trim().toLowerCase()</code> y luego <code>issue.tags.includes(tag)</code>. <code>addIssue</code> normaliza las etiquetas al crear, pero <code>loadBoard</code> acepta un fichero existente con etiquetas en mayúsculas sin normalizarlas.</p>
+        <p><strong>3. Hipótesis.</strong> «El filtro se compara en minúsculas contra etiquetas almacenadas que no fueron normalizadas; <code>addIssue</code> las normaliza, pero los datos importados no pasan por ahí».</p>
+        <p><strong>4. Test de regresión antes de tocar <code>src/</code>.</strong> Pide al agente que añada este test a <code>test/domain.test.ts</code> y lo ejecute:</p>
+        <pre><code class="language-typescript">test("listIssues filtra etiquetas sin distinguir mayúsculas en datos importados", () =&gt; {
+  const board = emptyBoard();
+  addIssue(board, { title: "Corregir parser" }, T0);
+  board.issues[0].tags = ["CLI"]; // simula un tablero heredado sin normalizar
+
+  assert.deepEqual(
+    listIssues(board, { tag: "cli" }).map((issue) =&gt; issue.id),
+    [1],
+  );
+});</code></pre>
+        <p>Línea a línea: se crea una incidencia con <code>addIssue</code> para tener un <code>Issue</code> válido; la siguiente línea fuerza la etiqueta en mayúsculas, que es el estado del fichero importado (no se usa <code>addIssue</code> con mayúsculas porque él normaliza); el filtro <code>tag: "cli"</code> es el mismo que llega desde la CLI; se comparan solo los IDs. Ejecuta <code>node --test test/domain.test.ts</code>: el test nuevo falla con <code>actual: []</code> frente a <code>expected: [ 1 ]</code>; los 7 existentes siguen verdes.</p>
+        <p><strong>5. Corregir.</strong> La corrección mínima compara normalizando el lado almacenado, sin modificar el fichero:</p>
+        <pre><code class="language-diff">-      if (tag &amp;&amp; !issue.tags.includes(tag)) return false;
++      if (tag &amp;&amp; !issue.tags.some((value) =&gt; value.trim().toLowerCase() === tag)) return false;</code></pre>
+        <p><code>some</code> devuelve <code>true</code> si alguna etiqueta guardada, recortada y pasada a minúsculas, coincide con el filtro ya normalizado. Se conserva la etiqueta original para mostrarla en <code>show</code> o <code>list</code> y no se altera el tablero. La alternativa —normalizar en <code>loadBoard</code>— cambiaría también lo que se muestra y el JSON que se vuelva a guardar; si se elige, debe cubrirse con otro test. Vuelve a ejecutar <code>node --test test/domain.test.ts</code>: el test de regresión pasa y los 7 previos siguen verdes (12 en total con el resto de la suite). Repite el comando de reproducción: ahora <code>--tag cli</code> muestra <code>#1 [open] (high) Corregir parser · #CLI</code>.</p>
+        <p><strong>6. Verificar y limpiar.</strong> Ejecuta la suite completa y borra el archivo temporal (<code>rm /tmp/bitacora-tag.json</code> o <code>Remove-Item</code>). El test de regresión se queda en el repositorio; el fichero temporal no.</p>
+      </section>
+      <!-- ======================== 4 · EJEMPLO REAL ======================== -->
+      <section id="ejemplo-real">
+        <h2><span class="section-number">4 ·</span> Ejemplo real</h2>
+        <p>Escenario habitual en un servidor MCP: un cliente informa de un error de parseo al leer la respuesta del servidor o de que «a veces llegan dos líneas por petición». En <code>src/mcp-server.ts</code>, la respuesta se escribe con <code>send()</code> como un único JSON por línea. Alguien añadió en una rama una línea de depuración dentro del manejador de líneas: <code>console.log("recibido", trimmed)</code>. <code>console.log</code> escribe en <code>stdout</code>, el mismo canal reservado para JSON-RPC.</p>
+        <p><strong>Reproducir con un pipe.</strong> No hace falta el IDE ni el cliente MCP; basta mandar mensajes por <code>stdin</code> y mirar <code>stdout</code>:</p>
+        <pre><code class="language-bash">printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"ping"}' \
+  | node src/mcp-server.ts --data /tmp/bitacora-mcp.json</code></pre>
+        <p>Salida esperada, una sola línea:</p>
+        <pre><code class="language-json">{"jsonrpc":"2.0","id":1,"result":{}}</code></pre>
+        <p>Salida con la instrumentación olvidada, dos líneas:</p>
+        <pre><code class="language-text">recibido {"jsonrpc":"2.0","id":1,"method":"ping"}
+{"jsonrpc":"2.0","id":1,"result":{}}</code></pre>
+        <p>Y con JSON inválido el servidor debe responder un error de parseo, no caerse:</p>
+        <pre><code class="language-bash">printf '%s\n' '{no-es-json}' | node src/mcp-server.ts --data /tmp/bitacora-mcp.json</code></pre>
+        <pre><code class="language-json">{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"JSON no válido"}}</code></pre>
+        <div class="callout callout--note">
+          <p class="callout__title">En PowerShell</p>
+          <p>Un here-string de una línea sirve como <code>stdin</code>: <code>'{"jsonrpc":"2.0","id":1,"method":"ping"}' | node src/mcp-server.ts --data "$env:TEMP\bitacora-mcp.json"</code>. Para separar <code>stdout</code> y <code>stderr</code>, redirige solo el error a un archivo con <code>2&gt; mcp.err</code> (bash) o <code>2&gt; mcp.err</code> (PowerShell) y compara lo que aparece en cada uno.</p>
+        </div>
+        <p><strong>Aislar e hipótesis.</strong> La línea extra no es una respuesta JSON-RPC: es texto plano en <code>stdout</code>. El protocolo MCP por stdio lee un mensaje JSON por línea; cualquier línea que no sea JSON rompe al cliente o desplaza las respuestas. Hipótesis: «hay un <code>console.log</code> de depuración en el handler de <code>stdin</code> que escribe en <code>stdout</code>». Para practicarlo en el repo descargado (que está limpio), añade temporalmente esa línea en <code>rl.on("line", (line) =&gt; { ... })</code>, observa el fallo y después sigue el ciclo. Los diagnósticos legítimos van a <code>stderr</code> con <code>console.error</code>, o no van.</p>
+        <p><strong>Test de regresión antes del arreglo.</strong> El test debe capturar el <code>stdout</code> crudo del proceso hijo y comprobar que cada línea es JSON-RPC, que <code>ping</code> responde con una sola línea y que el JSON inválido devuelve <code>-32700</code>. Añádelo a <code>test/mcp.test.ts</code>:</p>
+        <pre><code class="language-typescript">test("MCP: stdout solo contiene respuestas JSON-RPC válidas por línea", async () =&gt; {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bitacora-mcp-"));
+  const dataFile = path.join(dir, "bitacora.json");
+  const child = spawn(process.execPath, ["src/mcp-server.ts", "--data", dataFile], {
+    cwd: projectRoot,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  try {
+    let out = "";
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) =&gt; { out += chunk; });
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }) + "\n");
+    child.stdin.write("{no-es-json}\n");
+    child.stdin.end();
+    const code = await new Promise&lt;number | null&gt;((resolve) =&gt; child.once("exit", resolve));
+
+    const lines = out.trim().split("\n").map((line) =&gt; JSON.parse(line));
+    assert.equal(code, 0);
+    assert.equal(lines.length, 2);
+    assert.deepEqual(lines[0], { jsonrpc: "2.0", id: 1, result: {} });
+    assert.equal(lines[1].error.code, -32700);
+  } finally {
+    child.kill();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});</code></pre>
+        <p>Línea a línea: se crea un directorio temporal y se lanza el servidor con <code>process.execPath</code> (el mismo Node que ejecuta los tests); se acumula <code>stdout</code> como texto; se envían dos mensajes y se cierra <code>stdin</code>; al salir el proceso se parte la salida por líneas y se parsea cada una. Si hay una línea de depuración, <code>JSON.parse</code> lanza un error y el test falla en rojo; si el servidor no responde al JSON inválido, <code>lines.length</code> o el código de error fallan. Con la línea de depuración puesta, ejecuta <code>node --test test/mcp.test.ts</code>: el test nuevo falla y los 2 existentes pasan.</p>
+        <p><strong>Corregir y verificar.</strong> Elimina el <code>console.log</code>; si necesitas un diagnóstico temporal, usa <code>console.error</code> para que vaya a <code>stderr</code>. Repite el pipe: la salida vuelve a ser una única línea JSON. Ejecuta <code>node --test test/domain.test.ts test/cli.test.ts test/mcp.test.ts</code>: los 11 tests previos y el nuevo pasan (12 verdes). Comprueba también que <code>stderr</code> no se mezcla con <code>stdout</code> en el test y que no queda ningún log temporal en el código. Como verificación manual extra, repite el pipe con JSON inválido y confirma que la respuesta sigue siendo <code>-32700</code>.</p>
+      </section>
+      <!-- ======================== 5 · BUENAS PRÁCTICAS ======================== -->
+      <section id="buenas-practicas">
+        <h2><span class="section-number">5 ·</span> Buenas prácticas</h2>
+        <table>
+          <thead><tr><th>Haz</th><th>Evita</th><th>Por qué</th></tr></thead>
+          <tbody>
+            <tr><td>Reproducir con un comando mínimo y un archivo temporal</td><td>Pegar «no funciona» o 500 líneas de log</td><td>El agente necesita un hecho verificable y acotado, no ruido</td></tr>
+            <tr><td>Dar comando, salida real, esperado, versión y archivo</td><td>Resumir el error de memoria</td><td>Reduce hipótesis erróneas y vueltas innecesarias</td></tr>
+            <tr><td>Separar <code>stdout</code>, <code>stderr</code> y código de salida</td><td>Mezclarlos con <code>2&gt;&amp;1</code> y mirar solo el final</td><td>La CLI y MCP usan cada canal para un contrato distinto</td></tr>
+            <tr><td>Pedir hipótesis antes de editar <code>src/</code></td><td>Aceptar un parche especulativo</td><td>Una hipótesis clara se puede contrastar y refutar</td></tr>
+            <tr><td>Test de regresión primero, en rojo</td><td>Arreglar y «luego ya si eso» añadir test</td><td>Garantiza que el bug queda cubierto y que el rojo era real</td></tr>
+            <tr><td>En MCP, <code>stdout</code> solo JSON-RPC; logs a <code>stderr</code></td><td>Dejar <code>console.log</code> de depuración en el servidor</td><td>Una línea extra rompe el protocolo de un mensaje por línea</td></tr>
+            <tr><td>Un bug y un cambio a la vez, partiendo de la suite verde</td><td>Mezclar varios arreglos o ignorar un test que ya fallaba</td><td>Si algo cambia, sabes qué cambio lo causó</td></tr>
+            <tr><td>Datos de prueba mínimos y sin secretos</td><td>Adjuntar <code>data/</code> real o <code>.env</code></td><td>Reproducción determinista y sin filtraciones</td></tr>
+          </tbody>
+        </table>
+      </section>
+      <!-- ======================== 6 · ERRORES HABITUALES ======================== -->
+      <section id="errores">
+        <h2><span class="section-number">6 ·</span> Errores habituales</h2>
+        <h3>1. «Arréglalo» sin reproducción</h3>
+        <span class="code-label code-label--wrong">Mal — sin comando, sin salida, sin esperado</span>
+        <pre><code class="language-text">El list no funciona bien con las etiquetas. Arréglalo.</code></pre>
+        <span class="code-label code-label--right">Bien — informe verificable y acotado</span>
+        <pre><code class="language-text">Bug: con este fichero, `list --tag cli` imprime "Sin incidencias." pero `list --tag CLI`
+muestra #1 con la etiqueta #CLI.
+Repro: node src/cli.ts --data /tmp/bitacora-tag.json list --tag cli
+Esperado: #1 [open] (high) Corregir parser · #CLI
+Node: 22.18.0 (Windows 11, PowerShell)
+Archivo probable: src/domain.ts, función listIssues.
+Antes de tocar src/, escribe un test que reproduzca el fallo y ejecútalo.</code></pre>
+        <p>El primer mensaje obliga al agente a explorar y adivinar. El segundo le da todo lo necesario para reproducir, aislar y escribir un test rojo; si además pegas solo las líneas relevantes de la salida, el contexto no se llena de ruido.</p>
+        <h3>2. Varios arreglos a la vez o ignorar un test que ya fallaba</h3>
+        <span class="code-label code-label--wrong">Mal — parches cruzados sin línea base</span>
+        <pre><code class="language-text">Cambia domain.ts, store.ts y cli.ts a ver si así funciona. Si algún test falla, no pasa nada.</code></pre>
+        <span class="code-label code-label--right">Bien — línea base, una hipótesis y un cambio</span>
+        <pre><code class="language-bash">node --test test/domain.test.ts test/cli.test.ts test/mcp.test.ts
+# Si ya falla algo antes, anótalo y no lo mezcles con el bug.
+# Un solo cambio por turno; después, el mismo comando y comparación de salida.</code></pre>
+        <p>Si varios archivos cambian a la vez, no sabes cuál de los cambios arregló el bug ni cuál introdujo otro. Si ya había un test rojo antes de empezar, arréglalo o repórtalo primero: mezclado con tu investigación, contaminará todas las conclusiones.</p>
+        <h3>3. Dejar un <code>console.log</code> en el servidor MCP</h3>
+        <span class="code-label code-label--wrong">Mal — depuración en stdout</span>
+        <pre><code class="language-typescript">rl.on("line", (line) =&gt; {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  console.log("recibido", trimmed); // ❌ stdin no es stdout
+  // ...
+});</code></pre>
+        <span class="code-label code-label--right">Bien — sin log o con diagnóstico en stderr</span>
+        <pre><code class="language-typescript">rl.on("line", (line) =&gt; {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  // Si hiciera falta depurar: console.error("recibido", trimmed.length, "bytes");
+  // ... procesar y responder solo con send()
+});</code></pre>
+        <p><code>stdout</code> es el canal de respuestas JSON-RPC; un log ahí se cuela como si fuera un mensaje y rompe el cliente. Si necesitas diagnóstico temporal, <code>console.error</code> va a <code>stderr</code> y aun así debe quitarse antes de cerrar el cambio. El test de regresión del ejemplo real captura <code>stdout</code> para detectarlo.</p>
+      </section>
+      <!-- ======================== 7 · EJERCICIO GUIADO ======================== -->
+      <section id="ejercicio">
+        <h2><span class="section-number">7 ·</span> Ejercicio guiado</h2>
+        <p><strong>Reporte:</strong> «Al crear una incidencia con <code>--notes</code> y luego <code>--priority</code>, la prioridad se pierde y parte del flag acaba en el título».</p>
+        <ol class="steps">
+          <li>
+            <strong>Reproduce con un archivo temporal.</strong>
+            <pre><code class="language-bash">node src/cli.ts --data /tmp/bitacora-notes.json add "Título" --notes --priority high
+node src/cli.ts --data /tmp/bitacora-notes.json show 1</code></pre>
+            <p>Salida real con el código actual: el comando termina con código 0, imprime <code>#1 creada [medium] Título high</code> y <code>show 1</code> muestra <code>Título high</code> con notas <code>--priority</code>. Esperado: código 1 y <code>Error: Falta el valor de --notes</code> por <code>stderr</code>, sin crear la incidencia.</p>
+          </li>
+          <li>
+            <strong>Aísla y formula la hipótesis.</strong> El comando se ejecuta con el parser actual: al ver <code>--notes</code>, <code>parseArgs</code> toma el siguiente token (<code>--priority</code>) como valor sin comprobar si es otra opción; después <code>high</code> deja de ser un flag y se suma a los argumentos posicionales, que <code>add</code> une al título. Hipótesis: «faltan dos cosas: rechazar como valor un token que empieza por <code>--</code> y añadir un test que fije el mensaje <code>Falta el valor de --notes</code>».
+          </li>
+          <li>
+            <strong>Test de regresión primero.</strong> Añade a <code>test/cli.test.ts</code> y ejecuta <code>node --test test/cli.test.ts</code>:
+            <pre><code class="language-typescript">test("CLI: una opción seguida de otra opción falla por valor ausente", () =&gt; {
+  const temp = tempDataFile();
+  try {
+    const result = runCli(temp.file, ["add", "Título", "--notes", "--priority", "high"]);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /Falta el valor de --notes/);
+    assert.equal(fs.existsSync(temp.file), false);
+  } finally {
+    temp.cleanup();
+  }
+});</code></pre>
+            <p>En rojo, <code>result.status</code> es 0 en lugar de 1. Fíjate también en que comprobar que el archivo no existe verifica que el fallo ocurre antes de escribir nada.</p>
+          </li>
+          <li>
+            <strong>Pide el arreglo acotado.</strong> Con el test ya en rojo, pide al agente que modifique solo <code>src/cli.ts</code>, sin tocar tests ni otros archivos, y que ejecute la suite. La corrección mínima en <code>parseArgs</code> es:
+            <pre><code class="language-diff">     const value = argv[++i];
+-    if (value === undefined) {
++    if (value === undefined || value.startsWith("--")) {
+       throw new Error(`Falta el valor de ${token}`);
+     }</code></pre>
+            <p>El valor que empieza por <code>--</code> se trata como una opción mal colocada y se informa de que falta el valor de la opción anterior. El mensaje y el código de salida ya se producen en el mismo punto que antes, así que los tests existentes de <code>--data</code>, <code>--tag</code> y opciones desconocidas siguen pasando.</p>
+          </li>
+          <li>
+            <strong>Verifica.</strong> Ejecuta <code>node --test test/domain.test.ts test/cli.test.ts test/mcp.test.ts</code>: 12 tests verdes (los 11 previos y el nuevo). Repite el comando de reproducción: ahora debe imprimir <code>Error: Falta el valor de --notes</code> y terminar con código 1 (<code>echo $?</code> en bash; <code>$LASTEXITCODE</code> en PowerShell). Por último, borra el archivo temporal de prueba y revisa <code>git diff</code> para confirmar que solo cambió <code>src/cli.ts</code> y el test nuevo.
+          </li>
+        </ol>
+        <div class="callout callout--tip">
+          <p class="callout__title">Criterio de éxito</p>
+          <p>Puedes enseñar tres evidencias: el comando que reproducía el fallo antes, el test que estaba en rojo y la misma orden de antes dando el resultado correcto. Si no tienes el comando de reproducción, no has depurado: has parcheado.</p>
+        </div>
+      </section>
+      <!-- ======================== 8 · RETO ======================== -->
+      <section id="reto">
+        <h2><span class="section-number">8 ·</span> Reto</h2>
+        <div class="challenge">
+          <h3>🎯 Búsqueda sin tildes</h3>
+          <p>Los usuarios se quejan de que <code>list --search revision</code> no encuentra una incidencia titulada «Revisión de contrato», aunque <code>list --search Revisión</code> sí la encuentra. Sigue el ciclo completo: crea un tablero temporal con una incidencia que tenga esa tilde, reproduce el fallo con la CLI y anota la salida real y la esperada, escribe primero un test de regresión en <code>test/domain.test.ts</code> que falle con el código actual, formula una hipótesis y corrige solo la normalización de la búsqueda. La búsqueda debe seguir sin distinguir mayúsculas de minúsculas y debe encontrar coincidencias en título, notas y etiquetas; no debe cambiar las etiquetas ni el texto almacenado. Verifica con la suite completa y con el comando de reproducción, y limpia el archivo temporal.</p>
+          <p><em>Pista: la comparación actual usa <code>toLowerCase()</code> en los dos lados; añade una normalización que separe letras y diacríticos con <code>normalize("NFD")</code> y elimina los caracteres de la categoría <code>\p{Diacritic}</code> con una expresión regular y el flag <code>u</code>. Aplícala tanto a <code>query</code> como al texto donde buscas, y piensa si conviene extraer un helper para no duplicarla. No peques de ampliar el alcance: las tildes de <code>show</code> o del JSON guardado no cambian.</em></p>
+        </div>
+      </section>
+      <!-- ======================== 9 · RESUMEN ======================== -->
+      <section id="resumen">
+        <h2><span class="section-number">9 ·</span> Resumen</h2>
+        <ul>
+          <li>Sin reproducción no hay debugging: el primer paso es un comando mínimo con datos temporales y un resultado esperado.</li>
+          <li>Aísla la capa y escribe una hipótesis antes de cambiar código; pide al agente hipótesis antes de editar <code>src/</code>.</li>
+          <li>El test de regresión se escribe primero y debe fallar por la causa del bug; luego se corrige y se ejecuta la suite completa.</li>
+          <li>La información útil es concreta: comando exacto, salida real acotada, <code>stdout</code>/<code>stderr</code>, código de salida, versión, archivo y datos mínimos.</li>
+          <li>Los logs son temporales y acotados; en MCP <code>stdout</code> es solo JSON-RPC y los diagnósticos van a <code>stderr</code>.</li>
+          <li>Un bug por vez, sin mezclar arreglos ni ignorar tests que ya fallaban antes de empezar.</li>
+        </ul>
+        <table>
+          <thead><tr><th>Etapa</th><th>Qué produces</th><th>Qué evita</th></tr></thead>
+          <tbody>
+            <tr><td>Reproducir</td><td>Comando y datos mínimos en un directorio temporal</td><td>Parches a ciegas y dependencia de <code>data/</code> real</td></tr>
+            <tr><td>Aislar</td><td>Capa y función sospechosas, con evidencia</td><td>Cambiar tres archivos a la vez</td></tr>
+            <tr><td>Hipótesis</td><td>Una frase falsable sobre la causa</td><td>Pruebas aleatorias sugeridas por el agente</td></tr>
+            <tr><td>Instrumentar</td><td>Logs en <code>stderr</code> o test que reproduce el fallo</td><td>Ruido en <code>stdout</code> y logs olvidados</td></tr>
+            <tr><td>Corregir y verificar</td><td>Test rojo → verde, suite completa, mismo comando OK</td><td>Regresiones y bugs que vuelven</td></tr>
+          </tbody>
+        </table>
+      </section>
+      <!-- ======================== 10 · FAQ ======================== -->
+      <section id="faq">
+        <h2><span class="section-number">10 ·</span> Preguntas frecuentes</h2>
+        <div class="faq">
+          <details>
+            <summary>¿Siempre hay que reproducir antes de tocar código?</summary>
+            <div>
+              <p>Sí, salvo errores obvios de sintaxis o de import que la propia ejecución del test ya señala. Para cualquier bug de comportamiento, la reproducción es lo que demuestra que existe, que entiendes la causa y que tu arreglo lo elimina. Si no puedes reproducirlo, invierte el esfuerzo en conseguir más datos antes de editar código.</p>
+            </div>
+          </details>
+          <details>
+            <summary>¿Cuánto log debo pegarle al agente?</summary>
+            <div>
+              <p>El mínimo que contenga la evidencia: el comando, las líneas de error relevantes, la salida esperada y el código de salida. Si el log es largo, recorta o filtra por la zona del fallo, pero conserva el texto literal y separa <code>stdout</code> de <code>stderr</code>. Un volcado de 500 líneas gasta contexto y puede esconder justo la línea que importa.</p>
+            </div>
+          </details>
+          <details>
+            <summary>¿Por qué importa tanto <code>stdout</code> en el servidor MCP?</summary>
+            <div>
+              <p>Porque el transporte por stdio usa <code>stdout</code> como canal de mensajes JSON-RPC: un mensaje JSON por línea. El cliente lee cada línea y espera JSON válido; una línea de depuración, un aviso o un <code>console.log</code> se interpreta como un mensaje corrupto o desplaza la respuesta. Los diagnósticos van a <code>stderr</code>, que el cliente no confunde con respuestas del protocolo.</p>
+            </div>
+          </details>
+          <details>
+            <summary>¿Y si el bug no se reproduce en mi máquina?</summary>
+            <div>
+              <p>Pide o reúne los datos que faltan: versión exacta de Node, sistema operativo, comando completo, fichero de entrada y salida literal. Prueba con un archivo temporal mínimo que replique el caso. Mientras no haya reproducción, no dejes que el agente haga cambios especulativos en varios archivos; como mucho, una hipótesis y un experimento acotado.</p>
+            </div>
+          </details>
+          <details>
+            <summary>¿El test de regresión se escribe antes o después del arreglo?</summary>
+            <div>
+              <p>Antes, y debe fallar. Así demuestras que el test mide el bug y no es un adorno que pasa con cualquier código. Si lo escribes después, comprueba al menos que falla al revertir el arreglo (o al aplicar el cambio en un stash temporal), para asegurarte de que de verdad cubre la regresión.</p>
+            </div>
+          </details>
+        </div>
+      </section>
+    </article>
+  </main>
+  <script>window.SITE_BASE = '../../';</script>
+  <script src="../../assets/js/course-data.js"></script>
+  <script src="../../assets/js/highlight.js"></script>
+  <script src="../../assets/js/site.js"></script>
+</body>
+</html>
